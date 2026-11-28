@@ -29,6 +29,20 @@ python exportsam3/export_sam3.py --all
 
 This will export all 3 model components that you need to run inference (image encoder, text encoder, decoder) saving them in outputs/onnx
 
+For CoreML, export a separate set of optimized, batch-one models:
+
+```bash
+python exportsam3/export_sam3.py --all --device cpu --coreml-compatible
+```
+
+This writes to `outputs/onnx_coreml` by default. The image encoder uses rank-5
+window partitioning, a CoreML-friendly Gemm layout, and a rotary operation
+rewrite to avoid CPU fallback. The text encoder and decoder also use the Gemm
+layout, which avoids a multi-minute CoreML compile; the decoder additionally
+fixes `num_boxes` to one. All batch sizes are fixed at one and weights are
+inline, including when `--use-external-data` is set. The standard export
+remains dynamic batch and is the recommended path for CUDA.
+
 For additional export options run:
 
 ```bash
@@ -46,11 +60,76 @@ Generate mixed precision models using:
 python exportsam3/optimization.py
 ```
 
+For the CoreML export, use the CoreML-specific conversion instead:
+
+```bash
+python exportsam3/optimization.py --coreml
+```
+
+This reads and writes `outputs/onnx_coreml` by default (override with
+`--models-dir`/`--output-dir`). The image encoder and decoder are converted
+with a fusion-free float16 pass that keeps each graph in a single CoreML
+partition; the generic recipe fragments CoreML execution and is slower than
+fp32 there. The text encoder keeps the standard recipe because it runs on CPU.
+
 Notes: 
 
-* currently there is no optimization pass being run on the decoder.  It's already fairly small and inference is fast.
+* with the standard recipe there is no optimization pass being run on the decoder.  It's already fairly small and inference is fast.
 
 * All of the optimizations run on CPU and can take a while, so be patient.
+
+## Benchmarking
+
+After exporting the models, run:
+
+```bash
+python tests/benchmark.py
+```
+
+The benchmark tests the standard and mixed-precision exports when each complete
+set is present. It tests each available ONNX Runtime execution provider separately
+with CPU fallback; Azure is excluded by default because it is a remote inference
+provider. Use `--provider CoreMLExecutionProvider` (repeatable) to select providers,
+and `--standard-dir` or `--mixed-dir` to change model locations.
+
+It uses the `text_1` prompt for each of the three test images. For each provider
+and model variant, it loads fresh sessions for each image and averages the first
+inference times. It then uses the last sessions for one warmup pass and three
+measured passes over the images; `--warmups` and `--repetitions` change these
+counts. Loading times are averaged separately. The round-trip timing includes
+preprocessing and tokenization, but excludes image file loading, session creation,
+and postprocessing. Component times cover ONNX Runtime calls only.
+
+A separate profiled inference reports the number of distinct executed runtime
+nodes assigned to each provider per component. Fused nodes count as one, so
+these counts are not counts of the original ONNX operators or a complete static
+graph inventory. Profiling is excluded from timed runs. The CSV records requested
+and session-reported providers, timings, node counts, and failures in a
+timestamped file under `tests/outputs/benchmarks/`. Session creation does not
+clear OS or provider caches; cold timings are first calls on fresh sessions, not
+necessarily a cold machine. Incomplete model sets are skipped with a message.
+
+### CoreML
+
+To use the CoreML export, pass `device="coreml"` and the model paths from
+`outputs/onnx_coreml` to `Sam3ONNXInference`. The image encoder and decoder
+use CoreML MLProgram with CPU and GPU compute; the text encoder uses CPU,
+which matches CoreML's speed for it without the compile cost. CoreML must be
+available in ONNX Runtime. The standard `device="cuda"` path is unchanged.
+
+To benchmark the CoreML export:
+
+```bash
+python tests/benchmark.py --standard-dir outputs/onnx_coreml \
+  --provider CoreMLExecutionProvider --coreml-model-format MLProgram \
+  --coreml-compute-units CPUAndGPU --fixed-shapes
+```
+
+`--fixed-shapes` applies ONNX Runtime session overrides; it does not change the
+exported files. The benchmark uses batch size one and one no-box placeholder.
+Provider format and shape settings are recorded in the CSV. Like the inference
+API, the benchmark always runs the text encoder on CPU; the image encoder and
+decoder use the requested provider with CPU fallback.
 
 ## Inference Example
 

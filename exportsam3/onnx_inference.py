@@ -92,18 +92,38 @@ class Sam3ONNXInference:
         self.image_height = image_height
         self.image_width = image_width
 
-        providers = (
-            ["CUDAExecutionProvider", "CPUExecutionProvider"]
-            if device == "cuda"
-            else ["CPUExecutionProvider"]
-        )
-        self._preload_ort_dlls()
+        available_providers = ort.get_available_providers()
+        if device == "cuda" and "CUDAExecutionProvider" in available_providers:
+            providers = ["CUDAExecutionProvider", "CPUExecutionProvider"]
+            self._preload_ort_dlls()
+        else:
+            providers = ["CPUExecutionProvider"]
+
+        vision_providers: list[str | tuple[str, dict[str, str]]] = list(providers)
+        decoder_providers: list[str | tuple[str, dict[str, str]]] = list(providers)
+        if device == "coreml":
+            if "CoreMLExecutionProvider" not in available_providers:
+                raise RuntimeError("CoreMLExecutionProvider is not available")
+            coreml = (
+                "CoreMLExecutionProvider",
+                {"ModelFormat": "MLProgram", "MLComputeUnits": "CPUAndGPU"},
+            )
+            vision_providers = [coreml, "CPUExecutionProvider"]
+            decoder_providers = [coreml, "CPUExecutionProvider"]
 
         self.vision_encoder = ort.InferenceSession(
-            vision_encoder_path, providers=providers
+            vision_encoder_path, providers=vision_providers
         )
+        if device == "coreml":
+            self.vision_encoder.disable_fallback()
+            if "CoreMLExecutionProvider" not in self.vision_encoder.get_providers():
+                raise RuntimeError("CoreMLExecutionProvider failed to initialize")
         self.text_encoder = ort.InferenceSession(text_encoder_path, providers=providers)
-        self.decoder = ort.InferenceSession(decoder_path, providers=providers)
+        self.decoder = ort.InferenceSession(decoder_path, providers=decoder_providers)
+        if device == "coreml":
+            self.decoder.disable_fallback()
+            if "CoreMLExecutionProvider" not in self.decoder.get_providers():
+                raise RuntimeError("CoreMLExecutionProvider failed to initialize for the decoder")
 
         self.tokenizer = Tokenizer(bpe_path=bpe_path, context_length=32)
 

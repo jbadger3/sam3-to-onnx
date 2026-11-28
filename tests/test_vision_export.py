@@ -1,0 +1,174 @@
+from types import SimpleNamespace
+import sys
+
+import numpy as np
+import onnx
+import onnxruntime as ort
+import pytest
+import torch
+from transformers.models.sam3.configuration_sam3 import Sam3ViTConfig, Sam3VisionConfig
+from transformers.models.sam3.modeling_sam3 import Sam3VisionModel, window_partition, window_unpartition
+
+import exportsam3.export_sam3 as exporter
+from exportsam3.export_sam3 import (
+    VisionEncoderWrapper, export_vision_encoder, partition_windows_5d, unpartition_windows_5d,
+)
+
+
+def make_model():
+    config = Sam3ViTConfig(
+        hidden_size=32,
+        intermediate_size=64,
+        num_hidden_layers=2,
+        num_attention_heads=4,
+        image_size=16,
+        patch_size=4,
+        window_size=2,
+        pretrain_image_size=8,
+        global_attn_indexes=[1],
+    )
+    return SimpleNamespace(
+        vision_encoder=Sam3VisionModel(
+            Sam3VisionConfig(backbone_config=config, fpn_hidden_size=32)
+        )
+    )
+
+
+@pytest.mark.parametrize(("height", "width"), [(16, 16), (16, 24), (24, 16)])
+def test_vision_rotary_positions_and_forward(height, width):
+    model = make_model()
+    backbone = model.vision_encoder.backbone
+    local_layer, global_layer = backbone.layers
+    local_rotary = local_layer.rotary_emb
+    local_positions = getattr(local_layer, "position_ids", None)
+    original_image_size = backbone.config.image_size
+
+    wrapper = VisionEncoderWrapper(model, image_height=height, image_width=width).eval()
+    num_patches_h, num_patches_w = height // 4, width // 4
+    indices = torch.arange(num_patches_h * num_patches_w)
+    expected_positions = torch.stack(
+        (indices % num_patches_h, indices // num_patches_h), dim=-1
+    ) * (backbone.config.window_size / num_patches_h)
+
+    if hasattr(global_layer, "position_ids"):
+        torch.testing.assert_close(global_layer.position_ids, expected_positions)
+        assert local_layer.position_ids is local_positions
+    else:
+        rotary = global_layer.rotary_emb
+        assert (rotary.end_x, rotary.end_y) == (num_patches_h, num_patches_w)
+        assert rotary.scale == backbone.config.window_size / num_patches_h
+    assert local_layer.rotary_emb is local_rotary
+    assert backbone.config.image_size == original_image_size
+
+    with torch.no_grad():
+        outputs = wrapper(torch.randn(1, 3, height, width))
+    assert outputs[2].shape == (1, 32, num_patches_h, num_patches_w)
+
+
+def test_legacy_rotary_constructor(monkeypatch):
+    model = make_model()
+    global_layer = model.vision_encoder.backbone.layers[1]
+    if hasattr(global_layer, "position_ids"):
+        del global_layer.position_ids
+
+    calls = []
+
+    def legacy_rotary(config, end_x, end_y, scale):
+        calls.append((config, end_x, end_y, scale))
+        return torch.nn.Identity()
+
+    monkeypatch.setattr(exporter, "Sam3ViTRotaryEmbedding", legacy_rotary)
+    VisionEncoderWrapper(model, image_height=16, image_width=24)
+    assert calls == [(global_layer.config, 4, 6, 0.5)]
+
+
+def test_vision_onnx_export_rectangular(tmp_path):
+    model = make_model()
+    export_vision_encoder(model, tmp_path, device="cpu", image_height=16, image_width=24)
+    wrapper = VisionEncoderWrapper(model, image_height=16, image_width=24).eval()
+    images = torch.randn(2, 3, 16, 24)
+    with torch.no_grad():
+        expected = wrapper(images)
+    session = ort.InferenceSession(
+        str(tmp_path / "sam3_image_encoder.onnx"), providers=["CPUExecutionProvider"]
+    )
+    actual = session.run(None, {"images": images.numpy()})
+    for onnx_output, torch_output in zip(actual, expected):
+        np.testing.assert_allclose(onnx_output, torch_output.numpy(), rtol=1e-4, atol=1e-5)
+
+
+@pytest.mark.parametrize(("batch", "height", "width"), [(1, 4, 6), (2, 5, 7), (2, 3, 8)])
+def test_coreml_window_layout_matches_transformers(batch, height, width):
+    states = torch.randn(batch, height, width, 8)
+    expected, expected_padded = window_partition(states, 2)
+    actual, padded = partition_windows_5d(states, 2)
+    assert padded == expected_padded
+    torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+    torch.testing.assert_close(
+        unpartition_windows_5d(actual, 2, padded, (height, width)),
+        window_unpartition(expected, 2, expected_padded, (height, width)),
+        rtol=0, atol=0,
+    )
+
+
+@pytest.mark.parametrize(("height", "width"), [(16, 24), (20, 28)])
+def test_coreml_vision_export_matches_original(tmp_path, height, width):
+    model = make_model()
+    original = VisionEncoderWrapper(model, image_height=height, image_width=width).eval()
+    optimized = VisionEncoderWrapper(
+        model, image_height=height, image_width=width, coreml_compatible=True
+    ).eval()
+    images = torch.randn(2, 3, height, width)
+    with torch.no_grad():
+        expected = original(images)
+        actual = optimized(images)
+    for optimized_output, original_output in zip(actual, expected):
+        torch.testing.assert_close(optimized_output, original_output)
+
+    export_vision_encoder(
+        model, tmp_path, device="cpu", image_height=height, image_width=width,
+        coreml_compatible=True, use_external_data=True,
+    )
+    assert not (tmp_path / "sam3_image_encoder.onnx.data").exists()
+    exported = onnx.load(tmp_path / "sam3_image_encoder.onnx")
+    assert exported.graph.input[0].type.tensor_type.shape.dim[0].dim_value == 1
+    gemms = [node for node in exported.graph.node if node.op_type == "Gemm"]
+    assert gemms
+    assert all(next(attr.i for attr in node.attribute if attr.name == "transB") == 1 for node in gemms)
+    rotary_nodes = [
+        node for node in exported.graph.node
+        if "/attention/Neg" in node.name
+    ]
+    assert len(rotary_nodes) == 2 * len(model.vision_encoder.backbone.layers)
+    assert all(node.op_type == "Mul" for node in rotary_nodes)
+    session = ort.InferenceSession(
+        str(tmp_path / "sam3_image_encoder.onnx"), providers=["CPUExecutionProvider"]
+    )
+    with torch.no_grad():
+        expected = original(images[:1])
+    for onnx_output, original_output in zip(session.run(None, {"images": images[:1].numpy()}), expected):
+        np.testing.assert_allclose(onnx_output, original_output.numpy(), rtol=1e-4, atol=1e-5)
+    with pytest.raises(ort.capi.onnxruntime_pybind11_state.InvalidArgument):
+        session.run(None, {"images": images.numpy()})
+
+
+@pytest.mark.parametrize(("coreml", "expected_dir"), [(False, "onnx"), (True, "onnx_coreml")])
+def test_export_cli_selects_separate_output_directory(monkeypatch, tmp_path, coreml, expected_dir):
+    class Model:
+        def to(self, device):
+            return self
+
+        def eval(self):
+            return self
+
+    calls = []
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(exporter.Sam3Model, "from_pretrained", lambda *args: Model())
+    monkeypatch.setattr(exporter, "export_vision_encoder", lambda model, output, *args, **kwargs: calls.append((output, kwargs)))
+    args = ["export_sam3.py", "--module", "vision", "--device", "cpu"]
+    if coreml:
+        args.append("--coreml-compatible")
+    monkeypatch.setattr(sys, "argv", args)
+    exporter.main()
+    assert calls[0][0] == tmp_path.joinpath("outputs", expected_dir).relative_to(tmp_path)
+    assert calls[0][1]["coreml_compatible"] is coreml

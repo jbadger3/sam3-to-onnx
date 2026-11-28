@@ -2,10 +2,45 @@ import argparse
 from pathlib import Path
 
 import onnx
+from onnx import helper
 from onnxruntime.transformers import optimizer
+from onnxruntime.transformers.float16 import convert_float_to_float16
+from onnxruntime.transformers.onnx_model import OnnxModel
 
 
 DEFAULT_PRECISION = "mixed"
+
+
+def detach_initializer_outputs(model: onnx.ModelProto) -> int:
+    """Give graph outputs that are bare initializers a producing Identity node.
+
+    convert_float_to_float16 with keep_io_types creates a self-referencing Cast
+    for such outputs, which makes the graph fail topological sorting.
+    """
+    initializers = {tensor.name: tensor for tensor in model.graph.initializer}
+    names = set(initializers)
+    names.update(name for node in model.graph.node for name in (*node.input, *node.output))
+    count = 0
+    for output in model.graph.output:
+        tensor = initializers.get(output.name)
+        if tensor is None:
+            continue
+        renamed = f"{output.name}_constant"
+        suffix = 1
+        while renamed in names:
+            renamed = f"{output.name}_constant_{suffix}"
+            suffix += 1
+        names.add(renamed)
+        for node in model.graph.node:
+            for index, name in enumerate(node.input):
+                if name == output.name:
+                    node.input[index] = renamed
+        tensor.name = renamed
+        model.graph.node.append(
+            helper.make_node("Identity", [renamed], [output.name], name=f"{renamed}_identity")
+        )
+        count += 1
+    return count
 
 
 def get_model_paths(models_dir: Path) -> dict[str, Path]:
@@ -41,12 +76,55 @@ def parse_args() -> argparse.Namespace:
         ),
     )
     parser.add_argument(
+        "--coreml",
+        action="store_true",
+        default=False,
+        help=(
+            "Convert the image encoder and decoder with a fusion-free float16 "
+            "pass that keeps each graph in a single CoreML partition. Changes "
+            "the default directories to the CoreML export. The text encoder "
+            "keeps the standard recipe because it runs on CPU."
+        ),
+    )
+    parser.add_argument(
+        "--models-dir",
+        type=Path,
+        default=None,
+        help="Directory with the source ONNX models (default: outputs/onnx, or outputs/onnx_coreml with --coreml)",
+    )
+    parser.add_argument(
+        "--output-dir",
+        type=Path,
+        default=None,
+        help="Directory for the mixed precision models (default: outputs/onnx_mixed, or the models directory with --coreml)",
+    )
+    parser.add_argument(
         "--use-external-data",
         action="store_true",
         default=False,
         help="Store model weights in external .data files.",
     )
     return parser.parse_args()
+
+
+def convert_model_to_float16_for_coreml(model_path: Path, save_path: Path) -> None:
+    """Convert to float16 without fusion so CoreML keeps the graph in one piece.
+
+    The generic mixed recipe fuses contrib ops and leaves float32 islands, which
+    fragments CoreML execution into many partitions and slows inference. This
+    conversion keeps the topology intact: float16 everywhere, with casts only at
+    the float32 graph inputs and outputs. Weights stay inline for the CoreML
+    execution provider.
+    """
+    print(f"Converting {model_path} to float16 for CoreML")
+    model = onnx.load(str(model_path))
+    detached = detach_initializer_outputs(model)
+    if detached:
+        print(f"Detached {detached} initializer-backed graph outputs")
+    model = convert_float_to_float16(model, keep_io_types=True, op_block_list=[])
+    OnnxModel.graph_topological_sort(model.graph)
+    onnx.save_model(model, str(save_path))
+    print(f"Saved float16 model to: {save_path}")
 
 
 def convert_image_encoder_to_mixed_precision(
@@ -62,6 +140,9 @@ def convert_image_encoder_to_mixed_precision(
         hidden_size=1024,
         use_gpu=True,
     )
+    detached = detach_initializer_outputs(optimized_model.model)
+    if detached:
+        print(f"Detached {detached} initializer-backed graph outputs")
     optimized_model.convert_float_to_float16(
         keep_io_types=True,
         op_block_list=["Conv", "Cast"],
@@ -87,6 +168,9 @@ def convert_text_encoder_to_mixed_precision(
         model_type="clip",
         use_gpu=True,
     )
+    detached = detach_initializer_outputs(optimized_model.model)
+    if detached:
+        print(f"Detached {detached} initializer-backed graph outputs")
     optimized_model.convert_float_to_float16(
         keep_io_types=True,
         #op_block_list=["Cast"],
@@ -128,6 +212,7 @@ def convert_models_and_save(
     precision: str,
     parts: list[str],
     use_external_data: bool = False,
+    coreml: bool = False,
 ) -> None:
     if precision != "mixed":
         raise ValueError(f"Unsupported precision: {precision}")
@@ -137,11 +222,16 @@ def convert_models_and_save(
         selected_parts = {"image_encoder", "text_encoder", "decoder"}
 
     if "image_encoder" in selected_parts:
-        convert_image_encoder_to_mixed_precision(
-            model_paths["image_encoder"],
-            outputs_dir,
-            use_external_data=use_external_data,
-        )
+        if coreml:
+            convert_model_to_float16_for_coreml(
+                model_paths["image_encoder"], outputs_dir / "sam3_image_encoder_mixed.onnx"
+            )
+        else:
+            convert_image_encoder_to_mixed_precision(
+                model_paths["image_encoder"],
+                outputs_dir,
+                use_external_data=use_external_data,
+            )
 
     if "text_encoder" in selected_parts:
         convert_text_encoder_to_mixed_precision(
@@ -151,25 +241,32 @@ def convert_models_and_save(
         )
 
     if "decoder" in selected_parts:
-        convert_decoder_noop_to_mixed(
-            model_paths["decoder"],
-            outputs_dir,
-            use_external_data=use_external_data,
-        )
+        if coreml:
+            convert_model_to_float16_for_coreml(
+                model_paths["decoder"], outputs_dir / "sam3_decoder_mixed.onnx"
+            )
+        else:
+            convert_decoder_noop_to_mixed(
+                model_paths["decoder"],
+                outputs_dir,
+                use_external_data=use_external_data,
+            )
 
 def main() -> None:
     args = parse_args()
 
     project_root = Path(__file__).resolve().parents[1]
     base_outputs_dir = project_root / "outputs"
-    models_dir = base_outputs_dir / "onnx"
-    outputs_dir = base_outputs_dir / "onnx_mixed"
+    default_models_dir = base_outputs_dir / ("onnx_coreml" if args.coreml else "onnx")
+    models_dir = args.models_dir or default_models_dir
+    outputs_dir = args.output_dir or (models_dir if args.coreml else base_outputs_dir / "onnx_mixed")
     outputs_dir.mkdir(parents=True, exist_ok=True)
     model_paths = get_model_paths(models_dir)
     print(f"Validated {len(model_paths)} ONNX models from {models_dir}")
     print(f"Requested precision: {args.precision}")
     print(f"Requested parts: {args.parts}")
     print(f"Use external data: {args.use_external_data}")
+    print(f"CoreML conversion: {args.coreml}")
 
     convert_models_and_save(
         model_paths,
@@ -177,6 +274,7 @@ def main() -> None:
         args.precision,
         args.parts,
         use_external_data=args.use_external_data,
+        coreml=args.coreml,
     )
 
 

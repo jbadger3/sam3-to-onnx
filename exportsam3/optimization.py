@@ -107,7 +107,11 @@ def parse_args() -> argparse.Namespace:
     return parser.parse_args()
 
 
-def convert_model_to_float16_for_coreml(model_path: Path, save_path: Path) -> None:
+def convert_model_to_float16_for_coreml(
+    model_path: Path,
+    save_path: Path,
+    use_external_data: bool = False,
+) -> None:
     """Convert to float16 without fusion so CoreML keeps the graph in one piece.
 
     The generic mixed recipe fuses contrib ops and leaves float32 islands, which
@@ -123,7 +127,17 @@ def convert_model_to_float16_for_coreml(model_path: Path, save_path: Path) -> No
         print(f"Detached {detached} initializer-backed graph outputs")
     model = convert_float_to_float16(model, keep_io_types=True, op_block_list=[])
     OnnxModel.graph_topological_sort(model.graph)
-    onnx.save_model(model, str(save_path))
+    if use_external_data:
+        save_path.with_name(f"{save_path.name}.data").unlink(missing_ok=True)
+    onnx.save_model(
+        model,
+        str(save_path),
+        save_as_external_data=use_external_data,
+        all_tensors_to_one_file=use_external_data,
+        location=f"{save_path.name}.data" if use_external_data else None,
+        size_threshold=1024,
+        convert_attribute=False,
+    )
     print(f"Saved float16 model to: {save_path}")
 
 
@@ -150,6 +164,8 @@ def convert_image_encoder_to_mixed_precision(
     )
 
     save_path = outputs_dir / "sam3_image_encoder_mixed.onnx"
+    if use_external_data:
+        save_path.with_name(f"{save_path.name}.data").unlink(missing_ok=True)
     optimized_model.save_model_to_file(
         str(save_path),
         use_external_data_format=use_external_data,
@@ -178,6 +194,8 @@ def convert_text_encoder_to_mixed_precision(
     )
 
     save_path = outputs_dir / "sam3_text_encoder_mixed.onnx"
+    if use_external_data:
+        save_path.with_name(f"{save_path.name}.data").unlink(missing_ok=True)
     optimized_model.save_model_to_file(
         str(save_path),
         use_external_data_format=use_external_data,
@@ -194,6 +212,8 @@ def convert_decoder_noop_to_mixed(
     model = onnx.load(str(model_path), load_external_data=True)
 
     save_path = outputs_dir / "sam3_decoder_mixed.onnx"
+    if use_external_data:
+        save_path.with_name(f"{save_path.name}.data").unlink(missing_ok=True)
     onnx.save_model(
         model,
         str(save_path),
@@ -224,7 +244,9 @@ def convert_models_and_save(
     if "image_encoder" in selected_parts:
         if coreml:
             convert_model_to_float16_for_coreml(
-                model_paths["image_encoder"], outputs_dir / "sam3_image_encoder_mixed.onnx"
+                model_paths["image_encoder"],
+                outputs_dir / "sam3_image_encoder_mixed.onnx",
+                use_external_data=use_external_data,
             )
         else:
             convert_image_encoder_to_mixed_precision(
@@ -243,7 +265,9 @@ def convert_models_and_save(
     if "decoder" in selected_parts:
         if coreml:
             convert_model_to_float16_for_coreml(
-                model_paths["decoder"], outputs_dir / "sam3_decoder_mixed.onnx"
+                model_paths["decoder"],
+                outputs_dir / "sam3_decoder_mixed.onnx",
+                use_external_data=use_external_data,
             )
         else:
             convert_decoder_noop_to_mixed(

@@ -29,13 +29,13 @@ def test_detach_initializer_outputs_preserves_values():
 
 
 def test_coreml_float16_conversion_keeps_io_types_and_values(tmp_path):
-    weight = numpy_helper.from_array(np.arange(6, dtype=np.float32).reshape(2, 3), "weight")
+    weight = numpy_helper.from_array(np.arange(1024, dtype=np.float32).reshape(32, 32), "weight")
     position = numpy_helper.from_array(np.array([0.25, -0.5], dtype=np.float32), "position")
     graph = helper.make_graph(
         [helper.make_node("Gemm", ["images", "weight"], ["features"], transB=0)],
         "vision",
-        [helper.make_tensor_value_info("images", TensorProto.FLOAT, [1, 2])],
-        [helper.make_tensor_value_info("features", TensorProto.FLOAT, [1, 3]),
+        [helper.make_tensor_value_info("images", TensorProto.FLOAT, [1, 32])],
+        [helper.make_tensor_value_info("features", TensorProto.FLOAT, [1, 32]),
          helper.make_tensor_value_info("position", TensorProto.FLOAT, [2])],
         [weight, position],
     )
@@ -50,9 +50,22 @@ def test_coreml_float16_conversion_keeps_io_types_and_values(tmp_path):
         for value in (*converted.graph.input, *converted.graph.output)
     )
     assert {t.data_type for t in converted.graph.initializer} == {TensorProto.FLOAT16}
-    inputs = {"images": np.array([[2.0, 3.0]], dtype=np.float32)}
+    inputs = {"images": np.arange(32, dtype=np.float32).reshape(1, 32)}
     before = ort.InferenceSession(str(source), providers=["CPUExecutionProvider"]).run(None, inputs)
     after = ort.InferenceSession(str(target), providers=["CPUExecutionProvider"]).run(None, inputs)
     for expected, actual in zip(before, after):
         assert actual.dtype == np.float32
         np.testing.assert_allclose(actual, expected, rtol=1e-3, atol=1e-3)
+
+    external_target = tmp_path / "fp16_external.onnx"
+    convert_model_to_float16_for_coreml(source, external_target, use_external_data=True)
+    external_model = onnx.load(external_target, load_external_data=False)
+    assert (tmp_path / "fp16_external.onnx.data").is_file()
+    assert external_model.graph.initializer[0].external_data
+    assert not external_model.graph.initializer[1].external_data
+    sidecar = tmp_path / "fp16_external.onnx.data"
+    sidecar_size = sidecar.stat().st_size
+    convert_model_to_float16_for_coreml(source, external_target, use_external_data=True)
+    external_model = onnx.load(external_target, load_external_data=False)
+    assert sidecar.stat().st_size == sidecar_size
+    assert external_model.graph.initializer[0].external_data[1].value == "0"

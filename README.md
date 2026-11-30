@@ -107,7 +107,7 @@ graph inventory. Profiling is excluded from timed runs. The CSV records requeste
 and session-reported providers, hardware details (CPU model such as "Apple M2
 Pro", core count, memory, and NVIDIA GPU name when `nvidia-smi` is available),
 timings, node counts, and failures in a
-timestamped file under `tests/outputs/benchmarks/`. Session creation does not
+timestamped file under `tests/benchmarks/`. Session creation does not
 clear OS or provider caches; cold timings are first calls on fresh sessions, not
 necessarily a cold machine. Incomplete model sets are skipped with a message.
 

@@ -101,7 +101,7 @@ def parse_args():
     parser.add_argument("--standard-image-encoder", type=Path, help="Override the standard vision encoder path")
     parser.add_argument("--mixed-dir", type=Path, default=ROOT / "outputs/onnx_mixed")
     parser.add_argument("--data-dir", type=Path, default=ROOT / "tests/data")
-    parser.add_argument("--output-dir", type=Path, default=ROOT / "tests/outputs/benchmarks")
+    parser.add_argument("--output-dir", type=Path, default=ROOT / "tests/benchmarks")
     parser.add_argument("--bpe-path", type=Path, default=ROOT / "exportsam3/assets/bpe_simple_vocab_16e6.txt.gz")
     parser.add_argument("--warmups", type=nonnegative_int, default=1, help="Warmup passes over all images")
     parser.add_argument("--repetitions", type=positive_int, default=3, help="Measured passes over all images")

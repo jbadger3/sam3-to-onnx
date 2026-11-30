@@ -32,15 +32,6 @@ encoder, text encoder, decoder), saving them in `outputs/onnx_graph_opt_fp16`
 as `sam3_<component>_fp16.onnx`. By default the export applies graph transforms
 that provide both CoreML compatibility and boost to inference speed.  See 
 `exportsam3/graph_transforms.py` for details.
-transforms from `exportsam3/graph_transforms.py` — rank-5 window partitioning
-in the image encoder, constant-weight Gemm fusion with transposed weights, and
-a rotary operation rewrite — then converts the models to fp16 with a
-fusion-free pass that keeps each graph in a single partition. This combination
-is dramatically faster on both CoreML and NVIDIA GPUs, halves every model
-size, fixes the batch size to one and the decoder to 20 box-prompt slots
-(`predict()` pads unused slots automatically and raises past the cap), and keeps weights
-inline, including when `--use-external-data` is set. Model inputs and outputs
-stay float32, and each transform is documented in `graph_transforms.py`.
 
 Output directories follow `onnx[_graph_opt]_<precision>` and model names carry
 the precision suffix. Use `--precision fp32` to skip the float16 conversion,
@@ -63,7 +54,7 @@ without an NVIDIA GPU. The conversions can take a while, so be patient.
 
 ## Benchmarking
 
-After exporting the models, run:
+To run benchmarks on exported models, run:
 
 ```bash
 python tests/benchmark.py

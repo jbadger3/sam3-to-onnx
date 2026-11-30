@@ -315,5 +315,5 @@ def test_output_filename_includes_cpu_and_optional_gpu():
         "20260102T030405_678901Z.csv"
     )
     assert benchmark.output_filename(apple, timestamp) == (
-        f"sam3_benchmark_{system}_Apple-M2-Pro_20260102T030405_678901Z.csv"
+        f"sam3_benchmark_{system}_M2-Pro_20260102T030405_678901Z.csv"
     )

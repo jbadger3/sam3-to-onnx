@@ -294,7 +294,9 @@ def sanitize_name(value):
 
 
 def output_filename(hardware, timestamp):
-    parts = [platform.system(), hardware["cpu_model"]]
+    # Darwin already implies Apple, so drop the redundant brand prefix.
+    cpu = re.sub(r"^Apple\s+", "", hardware["cpu_model"])
+    parts = [platform.system(), cpu]
     gpu = hardware["gpu_name"]
     if gpu and not gpu.startswith(hardware["cpu_model"]):
         parts.append(gpu)

@@ -1,4 +1,9 @@
-"""Benchmark SAM3 ONNX inference across available execution providers."""
+"""Benchmark SAM3 ONNX inference using the shared inference engine.
+
+Each selected device is benchmarked with the same per-component execution
+providers that Sam3ONNXInference uses in production, so results reflect real
+inference behavior. Results are appended to a hardware-identified CSV.
+"""
 
 import argparse
 import csv
@@ -23,27 +28,58 @@ from PIL import Image
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
-from exportsam3.onnx_inference import Sam3ONNXInference
-from exportsam3.text_tokenizer import SimpleTokenizer
+from exportsam3.onnx_inference import (
+    COMPONENTS, DEVICE_PROVIDERS, DEVICES, ModelLoadTimeoutError, Sam3ONNXInference,
+    default_device,
+)
 
 
-COMPONENTS = ("image_encoder", "text_encoder", "decoder")
 VARIANT_SUFFIXES = {"fp32": "_fp32", "fp16": "_fp16"}
-CPU = "CPUExecutionProvider"
 DEFAULT_LOAD_TIMEOUT_S = 20.0
-
-
-class LoadTimeoutError(RuntimeError):
-    """All model components did not load within the time budget."""
 FIELDS = (
-    "timestamp_utc", "platform", "machine", "cpu_model", "cpu_cores", "memory_gb",
-    "gpu_name", "onnxruntime_version", "variant",
-    "requested_provider", "component", "model_path", "session_providers",
-    "coreml_model_format", "coreml_compute_units", "fixed_shapes",
-    "image_height", "image_width", "samples", "warmup_passes", "measured_passes",
+    "timestamp_utc", "platform", "cpu_model", "cpu_cores", "memory_gb", "gpu_name",
+    "onnxruntime_version", "model_variant", "device", "component", "session_providers",
+    "samples", "warmup_passes", "measured_passes",
     "mean_load_ms", "mean_cold_ms", "mean_warm_ms", "executed_nodes_by_provider",
     "status", "error",
 )
+
+
+def positive_int(value):
+    number = int(value)
+    if number < 1:
+        raise argparse.ArgumentTypeError("must be at least 1")
+    return number
+
+
+def nonnegative_int(value):
+    number = int(value)
+    if number < 0:
+        raise argparse.ArgumentTypeError("must be non-negative")
+    return number
+
+
+def parse_args():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--fp32-dir", type=Path, default=ROOT / "outputs/onnx_graph_opt_fp32")
+    parser.add_argument("--fp32-image-encoder", type=Path, help="Override the fp32 vision encoder path")
+    parser.add_argument("--fp16-dir", type=Path, default=ROOT / "outputs/onnx_graph_opt_fp16")
+    parser.add_argument("--data-dir", type=Path, default=ROOT / "tests/data")
+    parser.add_argument("--output-dir", type=Path, default=ROOT / "tests/benchmarks")
+    parser.add_argument("--bpe-path", type=Path, default=ROOT / "exportsam3/assets/bpe_simple_vocab_16e6.txt.gz")
+    parser.add_argument("--warmups", type=nonnegative_int, default=1, help="Warmup passes over all images")
+    parser.add_argument("--repetitions", type=positive_int, default=3, help="Measured passes over all images")
+    parser.add_argument(
+        "--device", action="append", choices=DEVICES,
+        help="Device to benchmark; may be repeated (default: the best available "
+             "device, so the image encoder never runs on CPU unless requested)",
+    )
+    parser.add_argument(
+        "--load-timeout", type=float, default=DEFAULT_LOAD_TIMEOUT_S,
+        help="Abort a test and record it as failed when loading all components "
+             f"takes longer than this many seconds (default: {DEFAULT_LOAD_TIMEOUT_S:.0f})",
+    )
+    return parser.parse_args()
 
 
 def read_command(arguments):
@@ -88,53 +124,6 @@ def hardware_info():
     }
 
 
-def positive_int(value):
-    number = int(value)
-    if number < 1:
-        raise argparse.ArgumentTypeError("must be at least 1")
-    return number
-
-
-def nonnegative_int(value):
-    number = int(value)
-    if number < 0:
-        raise argparse.ArgumentTypeError("must be non-negative")
-    return number
-
-
-def parse_args():
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--fp32-dir", type=Path, default=ROOT / "outputs/onnx_graph_opt_fp32")
-    parser.add_argument("--fp32-image-encoder", type=Path, help="Override the fp32 vision encoder path")
-    parser.add_argument("--fp16-dir", type=Path, default=ROOT / "outputs/onnx_graph_opt_fp16")
-    parser.add_argument("--data-dir", type=Path, default=ROOT / "tests/data")
-    parser.add_argument("--output-dir", type=Path, default=ROOT / "tests/benchmarks")
-    parser.add_argument("--bpe-path", type=Path, default=ROOT / "exportsam3/assets/bpe_simple_vocab_16e6.txt.gz")
-    parser.add_argument("--warmups", type=nonnegative_int, default=1, help="Warmup passes over all images")
-    parser.add_argument("--repetitions", type=positive_int, default=3, help="Measured passes over all images")
-    parser.add_argument(
-        "--provider", action="append", help="Limit to an available ONNX Runtime provider; may be repeated"
-    )
-    parser.add_argument(
-        "--coreml-model-format", choices=("NeuralNetwork", "MLProgram"),
-        default="NeuralNetwork", help="CoreML model format (default: NeuralNetwork)",
-    )
-    parser.add_argument(
-        "--coreml-compute-units", choices=("ALL", "CPUOnly", "CPUAndGPU", "CPUAndNeuralEngine"),
-        default="ALL", help="CoreML compute units (default: ALL)",
-    )
-    parser.add_argument(
-        "--fixed-shapes", action="store_true",
-        help="Specialize the exported batch and num_boxes dimensions to 1",
-    )
-    parser.add_argument(
-        "--load-timeout", type=float, default=DEFAULT_LOAD_TIMEOUT_S,
-        help="Abort a test and record it as failed when loading all components "
-             f"takes longer than this many seconds (default: {DEFAULT_LOAD_TIMEOUT_S:.0f})",
-    )
-    return parser.parse_args()
-
-
 def model_paths(directory, variant):
     suffix = VARIANT_SUFFIXES[variant]
     return {name: directory / f"sam3_{name}{suffix}.onnx" for name in COMPONENTS}
@@ -153,42 +142,18 @@ def load_samples(data_dir):
 
 
 class BenchmarkInference(Sam3ONNXInference):
-    def __init__(self, paths, providers, tokenizer, profile_dir=None,
-                 coreml_model_format="NeuralNetwork", fixed_shapes=False,
-                 coreml_compute_units="ALL", load_timeout_s=None):
-        self.tokenizer = tokenizer
-        self.sessions = {}
-        self.load_ms = {}
-        for component in COMPONENTS:
-            options = ort.SessionOptions()
-            if fixed_shapes:
-                options.add_free_dimension_override_by_name("batch", 1)
-                options.add_free_dimension_override_by_name("num_boxes", 1)
-            if profile_dir is not None:
-                options.enable_profiling = True
-                options.profile_file_prefix = str(profile_dir / component)
-            start = perf_counter()
-            # The text encoder always runs on CPU, which matches CoreML's speed
-            # for it without the compile cost, mirroring the inference API.
-            component_providers = [CPU] if component == "text_encoder" else list(providers)
-            session_providers = [
-                (provider, {"ModelFormat": coreml_model_format, "MLComputeUnits": coreml_compute_units})
-                if provider == "CoreMLExecutionProvider" else provider
-                for provider in component_providers
-            ]
-            session = ort.InferenceSession(str(paths[component]), sess_options=options, providers=session_providers)
-            self.load_ms[component] = (perf_counter() - start) * 1000
-            total_load_s = sum(self.load_ms.values()) / 1000
-            if load_timeout_s is not None and total_load_s > load_timeout_s:
-                raise LoadTimeoutError(
-                    f"Loading aborted after {component}: {total_load_s:.1f} s total "
-                    f"exceeds the {load_timeout_s:.0f} s budget"
-                )
-            session.disable_fallback()
-            if component_providers[0] not in session.get_providers():
-                raise RuntimeError(f"{component}: requested provider {component_providers[0]} was not initialized")
-            self.sessions[component] = session
+    """The shared inference engine plus per-component timing."""
 
+    def __init__(self, paths, device, bpe_path, profile_dir=None, load_timeout_s=None):
+        super().__init__(
+            vision_encoder_path=str(paths["image_encoder"]),
+            text_encoder_path=str(paths["text_encoder"]),
+            decoder_path=str(paths["decoder"]),
+            bpe_path=str(bpe_path),
+            device=device,
+            profile_dir=profile_dir,
+            load_timeout_s=load_timeout_s,
+        )
         image_shape = self.sessions["image_encoder"].get_inputs()[0].shape
         if len(image_shape) != 4 or not all(isinstance(size, int) and size > 0 for size in image_shape[2:]):
             raise ValueError(f"Image encoder requires fixed height and width, got {image_shape}")
@@ -225,12 +190,10 @@ class BenchmarkInference(Sam3ONNXInference):
         return times
 
 
-def profile_counts(paths, providers, tokenizer, sample, coreml_model_format, fixed_shapes,
-                   coreml_compute_units, load_timeout_s=None):
+def profile_counts(paths, device, bpe_path, sample, load_timeout_s=None):
     with tempfile.TemporaryDirectory(prefix="sam3-benchmark-profile-") as directory:
         engine = BenchmarkInference(
-            paths, providers, tokenizer, Path(directory), coreml_model_format, fixed_shapes,
-            coreml_compute_units, load_timeout_s,
+            paths, device, bpe_path, profile_dir=Path(directory), load_timeout_s=load_timeout_s
         )
         engine.run(*sample)
         counts = {}
@@ -249,20 +212,14 @@ def profile_counts(paths, providers, tokenizer, sample, coreml_model_format, fix
         return counts
 
 
-def benchmark(paths, providers, tokenizer, samples, warmups, repetitions,
-              coreml_model_format="NeuralNetwork", fixed_shapes=False, coreml_compute_units="ALL",
-              load_timeout_s=None):
+def benchmark(paths, device, bpe_path, samples, warmups, repetitions, load_timeout_s=None):
     cold = {name: [] for name in (*COMPONENTS, "round_trip")}
     loads = {name: [] for name in COMPONENTS}
     reported = {}
     for index, sample in enumerate(samples):
         if index:
             del engine
-        engine = BenchmarkInference(
-            paths, providers, tokenizer, coreml_model_format=coreml_model_format,
-            fixed_shapes=fixed_shapes, coreml_compute_units=coreml_compute_units,
-            load_timeout_s=load_timeout_s,
-        )
+        engine = BenchmarkInference(paths, device, bpe_path, load_timeout_s=load_timeout_s)
         for component in COMPONENTS:
             loads[component].append(engine.load_ms[component])
             actual = engine.sessions[component].get_providers()
@@ -281,13 +238,9 @@ def benchmark(paths, providers, tokenizer, samples, warmups, repetitions,
             for name, value in engine.run(*sample).items():
                 warm[name].append(value)
 
-    height, width = engine.image_height, engine.image_width
     del engine
-    counts = profile_counts(
-        paths, providers, tokenizer, samples[0], coreml_model_format, fixed_shapes,
-        coreml_compute_units, load_timeout_s,
-    )
-    return loads, cold, warm, reported, counts, height, width
+    counts = profile_counts(paths, device, bpe_path, samples[0], load_timeout_s)
+    return loads, cold, warm, reported, counts
 
 
 def sanitize_name(value):
@@ -308,14 +261,14 @@ def output_filename(hardware, timestamp):
 def main():
     args = parse_args()
     available = ort.get_available_providers()
-    providers = args.provider or [provider for provider in available if provider != "AzureExecutionProvider"]
-    if not providers:
-        raise RuntimeError("No execution providers available")
-    for provider in providers:
-        if provider not in available:
-            raise ValueError(f"Provider {provider} is unavailable; available providers: {available}")
+    devices = args.device or [default_device()]
+    for device in devices:
+        if DEVICE_PROVIDERS[device] not in available:
+            raise ValueError(
+                f"Device {device} requires {DEVICE_PROVIDERS[device]}; "
+                f"available providers: {available}"
+            )
     samples = load_samples(args.data_dir)
-    tokenizer = SimpleTokenizer(bpe_path=str(args.bpe_path), context_length=32)
     hardware = hardware_info()
     timestamp = datetime.now(timezone.utc)
     args.output_dir.mkdir(parents=True, exist_ok=True)
@@ -333,27 +286,19 @@ def main():
             if missing:
                 print(f"Skipping {variant}: missing models: {', '.join(missing)}", file=sys.stderr)
                 continue
-            for provider in providers:
-                ordered = [provider] if provider == CPU else [provider, CPU]
+            for device in devices:
                 common = {
                     "timestamp_utc": timestamp.isoformat(), "platform": platform.system(),
-                    "machine": platform.machine(), **hardware,
-                    "onnxruntime_version": ort.__version__,
-                    "variant": variant, "requested_provider": provider,
-                    "coreml_model_format": args.coreml_model_format if provider == "CoreMLExecutionProvider" else "",
-                    "coreml_compute_units": args.coreml_compute_units if provider == "CoreMLExecutionProvider" else "",
-                    "fixed_shapes": args.fixed_shapes,
+                    **hardware, "onnxruntime_version": ort.__version__,
+                    "model_variant": directory.name, "device": device,
                     "samples": len(samples), "warmup_passes": args.warmups,
                     "measured_passes": args.repetitions,
                 }
-                print(f"Benchmarking {variant} with {provider}...", flush=True)
+                print(f"Benchmarking {directory.name} on {device}...", flush=True)
                 try:
-                    if provider in ("CUDAExecutionProvider", "TensorrtExecutionProvider"):
-                        ort.preload_dlls()
-                    loads, cold, warm, reported, counts, height, width = benchmark(
-                        paths, ordered, tokenizer, samples, args.warmups, args.repetitions,
-                        args.coreml_model_format, args.fixed_shapes, args.coreml_compute_units,
-                        args.load_timeout,
+                    loads, cold, warm, reported, counts = benchmark(
+                        paths, device, args.bpe_path, samples, args.warmups,
+                        args.repetitions, args.load_timeout,
                     )
                 except (RuntimeError, ValueError, OSError, ort_errors.Fail,
                         ort_errors.InvalidArgument, ort_errors.RuntimeException,
@@ -361,17 +306,15 @@ def main():
                         ort_errors.InvalidProtobuf, ort_errors.NotFound,
                         ort_errors.EPFail, ort_errors.NotImplemented) as error:
                     errors += 1
-                    status = "failed" if isinstance(error, LoadTimeoutError) else "error"
-                    print(f"Failed {variant} / {provider}: {error}", file=sys.stderr)
+                    status = "failed" if isinstance(error, ModelLoadTimeoutError) else "error"
+                    print(f"Failed {directory.name} / {device}: {error}", file=sys.stderr)
                     writer.writerow({**common, "status": status, "error": str(error)})
                     file.flush()
                     continue
                 for component in (*COMPONENTS, "round_trip"):
                     writer.writerow({
                         **common, "component": component,
-                        "model_path": str(paths[component]) if component in paths else "",
                         "session_providers": json.dumps(reported[component]) if component in reported else "",
-                        "image_height": height, "image_width": width,
                         "mean_load_ms": (
                             f"{mean(loads[component]):.3f}" if component in loads
                             else f"{sum(mean(values) for values in loads.values()):.3f}"

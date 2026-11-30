@@ -1,5 +1,7 @@
 import argparse
+import logging
 from pathlib import Path
+from time import perf_counter
 from typing import Optional
 from importlib.util import find_spec
 
@@ -13,6 +15,52 @@ try:
 except ImportError:
     from text_tokenizer import SimpleTokenizer as Tokenizer
     from utils import get_nvidia_lib_paths
+
+
+logger = logging.getLogger(__name__)
+
+COMPONENTS = ("image_encoder", "text_encoder", "decoder")
+DEVICES = ("cuda", "coreml", "cpu")
+CPU = "CPUExecutionProvider"
+DEVICE_PROVIDERS = {"cuda": "CUDAExecutionProvider", "coreml": "CoreMLExecutionProvider", "cpu": CPU}
+
+
+class ModelLoadTimeoutError(RuntimeError):
+    """All model components did not load within the time budget."""
+
+
+def default_device() -> str:
+    """Pick the best available device: cuda, then coreml, then cpu."""
+    available = ort.get_available_providers()
+    for device in DEVICES:
+        if DEVICE_PROVIDERS[device] in available:
+            return device
+    return "cpu"
+
+
+def component_providers(device: str) -> dict:
+    """Best measured execution providers for each model component on a device.
+
+    On CUDA every component runs on the GPU. On CoreML the image encoder and
+    decoder run as MLProgram with CPU and GPU compute, while the text encoder
+    runs on CPU, which matches CoreML's speed for it without the compile cost.
+    """
+    if device == "cuda":
+        cuda = ["CUDAExecutionProvider", CPU]
+        return {component: list(cuda) for component in COMPONENTS}
+    if device == "coreml":
+        coreml = (
+            "CoreMLExecutionProvider",
+            {"ModelFormat": "MLProgram", "MLComputeUnits": "CPUAndGPU"},
+        )
+        return {
+            "image_encoder": [coreml, CPU],
+            "text_encoder": [CPU],
+            "decoder": [coreml, CPU],
+        }
+    if device == "cpu":
+        return {component: [CPU] for component in COMPONENTS}
+    raise ValueError(f"Unknown device: {device}; expected one of {DEVICES}")
 
 
 
@@ -87,43 +135,67 @@ class Sam3ONNXInference:
         bpe_path: str,
         image_height: int = 1008,
         image_width: int = 1008,
-        device: str = "cuda",
+        device: Optional[str] = None,
+        profile_dir: Optional[Path] = None,
+        load_timeout_s: Optional[float] = None,
     ):
         self.image_height = image_height
         self.image_width = image_width
+        self.device = device or default_device()
 
-        available_providers = ort.get_available_providers()
-        if device == "cuda" and "CUDAExecutionProvider" in available_providers:
-            providers = ["CUDAExecutionProvider", "CPUExecutionProvider"]
-            self._preload_ort_dlls()
-        else:
-            providers = ["CPUExecutionProvider"]
-
-        vision_providers: list[str | tuple[str, dict[str, str]]] = list(providers)
-        decoder_providers: list[str | tuple[str, dict[str, str]]] = list(providers)
-        if device == "coreml":
-            if "CoreMLExecutionProvider" not in available_providers:
-                raise RuntimeError("CoreMLExecutionProvider is not available")
-            coreml = (
-                "CoreMLExecutionProvider",
-                {"ModelFormat": "MLProgram", "MLComputeUnits": "CPUAndGPU"},
+        available = ort.get_available_providers()
+        required = DEVICE_PROVIDERS[self.device] if self.device in DEVICE_PROVIDERS else None
+        if required is None or required not in available:
+            raise RuntimeError(
+                f"Device {self.device!r} requires {required}, which is not available; "
+                f"available providers: {available}"
             )
-            vision_providers = [coreml, "CPUExecutionProvider"]
-            decoder_providers = [coreml, "CPUExecutionProvider"]
+        if self.device == "cuda":
+            self._preload_ort_dlls()
+        logger.info("Using device %s", self.device)
 
-        self.vision_encoder = ort.InferenceSession(
-            vision_encoder_path, providers=vision_providers
-        )
-        if device == "coreml":
-            self.vision_encoder.disable_fallback()
-            if "CoreMLExecutionProvider" not in self.vision_encoder.get_providers():
-                raise RuntimeError("CoreMLExecutionProvider failed to initialize")
-        self.text_encoder = ort.InferenceSession(text_encoder_path, providers=providers)
-        self.decoder = ort.InferenceSession(decoder_path, providers=decoder_providers)
-        if device == "coreml":
-            self.decoder.disable_fallback()
-            if "CoreMLExecutionProvider" not in self.decoder.get_providers():
-                raise RuntimeError("CoreMLExecutionProvider failed to initialize for the decoder")
+        paths = {
+            "image_encoder": vision_encoder_path,
+            "text_encoder": text_encoder_path,
+            "decoder": decoder_path,
+        }
+        providers = component_providers(self.device)
+        self.sessions = {}
+        self.load_ms = {}
+        for component in COMPONENTS:
+            options = None
+            if profile_dir is not None:
+                options = ort.SessionOptions()
+                options.enable_profiling = True
+                options.profile_file_prefix = str(Path(profile_dir) / component)
+            start = perf_counter()
+            session = ort.InferenceSession(
+                str(paths[component]), sess_options=options, providers=providers[component]
+            )
+            self.load_ms[component] = (perf_counter() - start) * 1000
+            total_load_s = sum(self.load_ms.values()) / 1000
+            if load_timeout_s is not None and total_load_s > load_timeout_s:
+                raise ModelLoadTimeoutError(
+                    f"Loading aborted after {component}: {total_load_s:.1f} s total "
+                    f"exceeds the {load_timeout_s:.0f} s budget"
+                )
+            requested = providers[component][0]
+            requested_name = requested[0] if isinstance(requested, tuple) else requested
+            if requested_name != CPU:
+                session.disable_fallback()
+                if requested_name not in session.get_providers():
+                    raise RuntimeError(
+                        f"{component}: requested provider {requested_name} failed to initialize"
+                    )
+            logger.info(
+                "Loaded %s in %.0f ms on %s",
+                component, self.load_ms[component], session.get_providers(),
+            )
+            self.sessions[component] = session
+
+        self.vision_encoder = self.sessions["image_encoder"]
+        self.text_encoder = self.sessions["text_encoder"]
+        self.decoder = self.sessions["decoder"]
 
         self.tokenizer = Tokenizer(bpe_path=bpe_path, context_length=32)
 
@@ -348,7 +420,8 @@ def main():
         "--output", type=str, default="output-v2.png", help="Output path"
     )
     parser.add_argument("--conf", type=float, default=0.5, help="Confidence threshold")
-    parser.add_argument("--device", type=str, default="cuda")
+    parser.add_argument("--device", type=str, default=None, choices=DEVICES,
+                        help="Inference device (default: best available)")
     parser.add_argument("--image-height", type=int, default=1008)
     parser.add_argument("--image-width", type=int, default=1008)
     args = parser.parse_args()

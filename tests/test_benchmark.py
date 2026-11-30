@@ -27,29 +27,29 @@ def tensor(name, dtype, shape):
 
 @pytest.fixture
 def benchmark_data(tmp_path):
-    model_dir = tmp_path / "models"
+    model_dir = tmp_path / "onnx_graph_opt_fp32"
     model_dir.mkdir()
-    image = tensor("images", TensorProto.FLOAT, ["batch", 3, 4, 4])
+    image = tensor("images", TensorProto.FLOAT, [1, 3, 4, 4])
     feature_names = ("fpn_feat_0", "fpn_feat_1", "fpn_feat_2", "fpn_pos_2")
-    features = [tensor(name, TensorProto.FLOAT, ["batch", 3, 4, 4]) for name in feature_names]
+    features = [tensor(name, TensorProto.FLOAT, [1, 3, 4, 4]) for name in feature_names]
     save_model(
         model_dir / "sam3_image_encoder_fp32.onnx", [image], features,
         [helper.make_node("Identity", ["images"], [name]) for name in feature_names],
     )
-    ids = tensor("input_ids", TensorProto.INT64, ["batch", 32])
-    mask = tensor("attention_mask", TensorProto.INT64, ["batch", 32])
-    text_features = tensor("text_features", TensorProto.FLOAT, ["batch", 32])
-    text_mask = tensor("text_mask", TensorProto.BOOL, ["batch", 32])
+    ids = tensor("input_ids", TensorProto.INT64, [1, 32])
+    mask = tensor("attention_mask", TensorProto.INT64, [1, 32])
+    text_features = tensor("text_features", TensorProto.FLOAT, [1, 32])
+    text_mask = tensor("text_mask", TensorProto.BOOL, [1, 32])
     save_model(
         model_dir / "sam3_text_encoder_fp32.onnx", [ids, mask], [text_features, text_mask],
         [helper.make_node("Cast", ["input_ids"], ["text_features"], to=TensorProto.FLOAT),
          helper.make_node("Cast", ["attention_mask"], ["text_mask"], to=TensorProto.BOOL)],
     )
-    boxes = tensor("input_boxes", TensorProto.FLOAT, ["batch", "num_boxes", 4])
-    labels = tensor("input_boxes_labels", TensorProto.INT64, ["batch", "num_boxes"])
+    boxes = tensor("input_boxes", TensorProto.FLOAT, [1, 1, 4])
+    labels = tensor("input_boxes_labels", TensorProto.INT64, [1, 1])
     save_model(
         model_dir / "sam3_decoder_fp32.onnx", [*features, text_features, text_mask, boxes, labels],
-        [tensor("pred_masks", TensorProto.FLOAT, ["batch", 3, 4, 4])],
+        [tensor("pred_masks", TensorProto.FLOAT, [1, 3, 4, 4])],
         [helper.make_node("Identity", ["fpn_feat_0"], ["pred_masks"])],
     )
 
@@ -68,16 +68,20 @@ def benchmark_data(tmp_path):
     return model_dir, data
 
 
+def run_benchmark(model_dir, data, output, *arguments, fp16_dir=None):
+    return subprocess.run(
+        [sys.executable, str(Path(benchmark.__file__)), "--fp32-dir", str(model_dir),
+         "--fp16-dir", str(fp16_dir or model_dir.parent / "missing"), "--data-dir", str(data),
+         "--output-dir", str(output), "--device", "cpu", *arguments],
+        text=True, capture_output=True,
+    )
+
+
 def test_cpu_benchmark_creates_csv_and_skips_missing_variant(tmp_path, benchmark_data):
     model_dir, data = benchmark_data
     output = tmp_path / "output"
-    command = [
-        sys.executable, str(Path(benchmark.__file__)), "--fp32-dir", str(model_dir),
-        "--fp16-dir", str(tmp_path / "missing"), "--data-dir", str(data),
-        "--output-dir", str(output), "--provider", "CPUExecutionProvider",
-        "--warmups", "1", "--repetitions", "2",
-    ]
-    result = subprocess.run(command, text=True, capture_output=True, check=True)
+    result = run_benchmark(model_dir, data, output, "--warmups", "1", "--repetitions", "2")
+    assert result.returncode == 0, result.stderr
     assert "Skipping fp16" in result.stderr
     files = list(output.glob("sam3_benchmark_*.csv"))
     assert len(files) == 1
@@ -86,23 +90,23 @@ def test_cpu_benchmark_creates_csv_and_skips_missing_variant(tmp_path, benchmark
     assert [row["component"] for row in rows] == [*benchmark.COMPONENTS, "round_trip"]
     for row in rows:
         assert row["status"] == "ok"
-        assert row["requested_provider"] == "CPUExecutionProvider"
+        assert row["device"] == "cpu"
+        assert row["model_variant"] == "onnx_graph_opt_fp32"
+        assert row["cpu_model"]
         assert (row["samples"], row["warmup_passes"], row["measured_passes"]) == ("3", "1", "2")
-        assert (row["image_height"], row["image_width"]) == ("4", "4")
+        assert float(row["mean_load_ms"]) >= 0
         assert float(row["mean_cold_ms"]) >= 0
         assert float(row["mean_warm_ms"]) >= 0
         if row["component"] != "round_trip":
-            assert float(row["mean_load_ms"]) >= 0
             assert "CPUExecutionProvider" in json.loads(row["session_providers"])
             assert json.loads(row["executed_nodes_by_provider"])["CPUExecutionProvider"] > 0
         else:
-            assert float(row["mean_load_ms"]) >= 0
             assert not row["executed_nodes_by_provider"]
 
 
 def test_both_model_variants_are_benchmarked(tmp_path, benchmark_data):
     model_dir, data = benchmark_data
-    fp16 = tmp_path / "fp16"
+    fp16 = tmp_path / "onnx_graph_opt_fp16"
     fp16.mkdir()
     for component in benchmark.COMPONENTS:
         shutil.copyfile(
@@ -110,44 +114,31 @@ def test_both_model_variants_are_benchmarked(tmp_path, benchmark_data):
             fp16 / f"sam3_{component}_fp16.onnx",
         )
     output = tmp_path / "output"
-    subprocess.run(
-        [sys.executable, str(Path(benchmark.__file__)), "--fp32-dir", str(model_dir),
-         "--fp16-dir", str(fp16), "--data-dir", str(data), "--output-dir", str(output),
-         "--provider", "CPUExecutionProvider", "--warmups", "0", "--repetitions", "1"],
-        text=True, capture_output=True, check=True,
-    )
+    result = run_benchmark(model_dir, data, output, "--warmups", "0", "--repetitions", "1",
+                           fp16_dir=fp16)
+    assert result.returncode == 0, result.stderr
     with next(output.glob("*.csv")).open(newline="") as file:
         rows = list(csv.DictReader(file))
     assert len(rows) == 8
-    assert {row["variant"] for row in rows} == {"fp32", "fp16"}
+    assert {row["model_variant"] for row in rows} == {"onnx_graph_opt_fp32", "onnx_graph_opt_fp16"}
 
 
-def test_benchmark_image_override_and_fixed_shapes(tmp_path, benchmark_data):
+def test_image_encoder_override_replaces_missing_model(tmp_path, benchmark_data):
     models, data = benchmark_data
     alternative = tmp_path / "vision.onnx"
-    shutil.copyfile(models / "sam3_image_encoder_fp32.onnx", alternative)
+    (models / "sam3_image_encoder_fp32.onnx").rename(alternative)
     output = tmp_path / "output"
-    subprocess.run(
-        [sys.executable, str(Path(benchmark.__file__)), "--fp32-dir", str(models),
-         "--fp32-image-encoder", str(alternative), "--fp16-dir", str(tmp_path / "missing"),
-         "--data-dir", str(data), "--output-dir", str(output), "--provider", benchmark.CPU,
-         "--fixed-shapes", "--warmups", "0", "--repetitions", "1"],
-        text=True, capture_output=True, check=True,
-    )
+    result = run_benchmark(models, data, output, "--fp32-image-encoder", str(alternative),
+                           "--warmups", "0", "--repetitions", "1")
+    assert result.returncode == 0, result.stderr
     with next(output.glob("*.csv")).open(newline="") as file:
         rows = list(csv.DictReader(file))
-    assert rows[0]["model_path"] == str(alternative)
-    assert all(row["fixed_shapes"] == "True" for row in rows)
+    assert all(row["status"] == "ok" for row in rows)
 
 
 def test_missing_models_is_not_reported_as_success(tmp_path, benchmark_data):
     _, data = benchmark_data
-    result = subprocess.run(
-        [sys.executable, str(Path(benchmark.__file__)), "--fp32-dir", str(tmp_path / "missing"),
-         "--fp16-dir", str(tmp_path / "missing"), "--data-dir", str(data),
-         "--output-dir", str(tmp_path / "output"), "--provider", "CPUExecutionProvider"],
-        text=True, capture_output=True,
-    )
+    result = run_benchmark(tmp_path / "missing", data, tmp_path / "output")
     assert result.returncode != 0
     assert "Skipping fp32" in result.stderr
     assert "Skipping fp16" in result.stderr
@@ -157,14 +148,9 @@ def test_model_load_failure_is_recorded(tmp_path, benchmark_data):
     model_dir, data = benchmark_data
     (model_dir / "sam3_decoder_fp32.onnx").write_bytes(b"not an onnx model")
     output = tmp_path / "output"
-    result = subprocess.run(
-        [sys.executable, str(Path(benchmark.__file__)), "--fp32-dir", str(model_dir),
-         "--fp16-dir", str(tmp_path / "missing"), "--data-dir", str(data),
-         "--output-dir", str(output), "--provider", "CPUExecutionProvider"],
-        text=True, capture_output=True,
-    )
+    result = run_benchmark(model_dir, data, output)
     assert result.returncode != 0
-    assert "Failed fp32 / CPUExecutionProvider" in result.stderr
+    assert "Failed onnx_graph_opt_fp32 / cpu" in result.stderr
     with next(output.glob("*.csv")).open(newline="") as file:
         rows = list(csv.DictReader(file))
     assert len(rows) == 1
@@ -172,10 +158,24 @@ def test_model_load_failure_is_recorded(tmp_path, benchmark_data):
     assert rows[0]["error"]
 
 
-def test_requested_unavailable_provider_is_rejected(monkeypatch, tmp_path):
+def test_load_timeout_records_failed_row(tmp_path, benchmark_data):
+    model_dir, data = benchmark_data
+    output = tmp_path / "output"
+    result = run_benchmark(model_dir, data, output, "--load-timeout", "0")
+    assert result.returncode != 0
+    assert "exceeds the 0 s budget" in result.stderr
+    with next(output.glob("*.csv")).open(newline="") as file:
+        rows = list(csv.DictReader(file))
+    assert len(rows) == 1
+    assert rows[0]["status"] == "failed"
+    assert "budget" in rows[0]["error"]
+    assert not rows[0]["mean_warm_ms"]
+
+
+def test_requested_unavailable_device_is_rejected(monkeypatch, tmp_path):
     monkeypatch.setattr(benchmark.ort, "get_available_providers", lambda: ["CPUExecutionProvider"])
-    monkeypatch.setattr(sys, "argv", ["benchmark.py", "--provider", "CoreMLExecutionProvider"])
-    with pytest.raises(ValueError, match="unavailable"):
+    monkeypatch.setattr(sys, "argv", ["benchmark.py", "--device", "cuda"])
+    with pytest.raises(ValueError, match="requires CUDAExecutionProvider"):
         benchmark.main()
 
 
@@ -187,10 +187,9 @@ def test_cold_and_warm_runs_use_expected_sessions(monkeypatch):
             return ["CPUExecutionProvider"]
 
     class Engine:
-        def __init__(self, paths, providers, tokenizer, **kwargs):
+        def __init__(self, paths, device, bpe_path, **kwargs):
             self.sessions = {name: Session() for name in benchmark.COMPONENTS}
             self.load_ms = dict.fromkeys(benchmark.COMPONENTS, 1.0)
-            self.image_height = self.image_width = 4
             self.calls = []
             instances.append(self)
 
@@ -199,80 +198,12 @@ def test_cold_and_warm_runs_use_expected_sessions(monkeypatch):
             return dict.fromkeys((*benchmark.COMPONENTS, "round_trip"), 1.0)
 
     monkeypatch.setattr(benchmark, "BenchmarkInference", Engine)
-    monkeypatch.setattr(benchmark, "profile_counts", lambda *args: {})
+    monkeypatch.setattr(benchmark, "profile_counts", lambda *args, **kwargs: {})
     samples = [(None, str(i)) for i in range(3)]
-    _, cold, warm, _, _, _, _ = benchmark.benchmark({}, ["CPUExecutionProvider"], None, samples, 1, 2)
+    _, cold, warm, _, _ = benchmark.benchmark({}, "cpu", "bpe", samples, 1, 2)
     assert [len(instance.calls) for instance in instances] == [1, 1, 10]
     assert all(len(values) == 3 for values in cold.values())
     assert all(len(values) == 6 for values in warm.values())
-
-
-def test_fixed_shapes_specializes_session_inputs(benchmark_data):
-    models, _ = benchmark_data
-    paths = benchmark.model_paths(models, "fp32")
-    dynamic = benchmark.BenchmarkInference(paths, [benchmark.CPU], None)
-    fixed = benchmark.BenchmarkInference(paths, [benchmark.CPU], None, fixed_shapes=True)
-    assert dynamic.sessions["image_encoder"].get_inputs()[0].shape[0] == "batch"
-    assert fixed.sessions["image_encoder"].get_inputs()[0].shape[0] == 1
-    dynamic_boxes = dynamic.sessions["decoder"].get_inputs()[-2]
-    fixed_boxes = fixed.sessions["decoder"].get_inputs()[-2]
-    assert dynamic_boxes.shape == ["batch", "num_boxes", 4]
-    assert fixed_boxes.shape == [1, 1, 4]
-
-
-def test_text_encoder_always_runs_on_cpu(monkeypatch, benchmark_data):
-    models, _ = benchmark_data
-    received = {}
-
-    class FakeInput:
-        shape = [1, 3, 4, 4]
-
-    class Session:
-        def __init__(self, path, sess_options=None, providers=None):
-            received[Path(path).stem.removesuffix("_fp32")] = providers
-            self.providers = providers
-
-        def get_providers(self):
-            return [item[0] if isinstance(item, tuple) else item for item in self.providers]
-
-        def get_inputs(self):
-            return [FakeInput()]
-
-        def disable_fallback(self):
-            pass
-
-    monkeypatch.setattr(benchmark.ort, "InferenceSession", Session)
-    benchmark.BenchmarkInference(
-        benchmark.model_paths(models, "fp32"),
-        ["CoreMLExecutionProvider", benchmark.CPU], None,
-        coreml_model_format="MLProgram", coreml_compute_units="CPUAndGPU",
-    )
-    coreml = ("CoreMLExecutionProvider", {"ModelFormat": "MLProgram", "MLComputeUnits": "CPUAndGPU"})
-    assert received["sam3_image_encoder"] == [coreml, benchmark.CPU]
-    assert received["sam3_text_encoder"] == [benchmark.CPU]
-    assert received["sam3_decoder"] == [coreml, benchmark.CPU]
-
-
-def test_coreml_model_format_is_passed_to_sessions(monkeypatch, benchmark_data):
-    models, _ = benchmark_data
-    actual_constructor = benchmark.ort.InferenceSession
-    received = []
-
-    def create_session(path, sess_options, providers):
-        received.append(providers)
-        return actual_constructor(path, sess_options=sess_options, providers=[benchmark.CPU])
-
-    monkeypatch.setattr(benchmark.ort, "InferenceSession", create_session)
-    with pytest.raises(RuntimeError, match="requested provider"):
-        benchmark.BenchmarkInference(
-            benchmark.model_paths(models, "fp32"),
-            ["CoreMLExecutionProvider", benchmark.CPU], None,
-            coreml_model_format="MLProgram", coreml_compute_units="CPUAndGPU",
-        )
-    assert received == [[
-        ("CoreMLExecutionProvider", {"ModelFormat": "MLProgram", "MLComputeUnits": "CPUAndGPU"}),
-        benchmark.CPU,
-    ]]
 
 
 def test_hardware_info_reports_local_machine():
@@ -283,26 +214,6 @@ def test_hardware_info_reports_local_machine():
     if sys.platform == "darwin":
         assert info["cpu_model"].startswith("Apple")
         assert int(info["memory_gb"]) >= 1
-
-
-def test_load_timeout_records_failed_row(tmp_path, benchmark_data):
-    model_dir, data = benchmark_data
-    output = tmp_path / "output"
-    result = subprocess.run(
-        [sys.executable, str(Path(benchmark.__file__)), "--fp32-dir", str(model_dir),
-         "--fp16-dir", str(tmp_path / "missing"), "--data-dir", str(data),
-         "--output-dir", str(output), "--provider", "CPUExecutionProvider",
-         "--load-timeout", "0"],
-        text=True, capture_output=True,
-    )
-    assert result.returncode != 0
-    assert "exceeds the 0 s budget" in result.stderr
-    with next(output.glob("*.csv")).open(newline="") as file:
-        rows = list(csv.DictReader(file))
-    assert len(rows) == 1
-    assert rows[0]["status"] == "failed"
-    assert "budget" in rows[0]["error"]
-    assert not rows[0]["mean_warm_ms"]
 
 
 def test_output_filename_includes_cpu_and_optional_gpu():

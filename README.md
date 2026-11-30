@@ -67,12 +67,16 @@ python tests/benchmark.py
 ```
 
 The benchmark tests the fp32 and fp16 exports when each complete set is
-present (`--fp32-dir` and `--fp16-dir` change the locations). It tests each
-available ONNX Runtime execution provider separately
-with CPU fallback; Azure is excluded by default because it is a remote inference
-provider. Use `--provider CoreMLExecutionProvider` (repeatable) to select providers.
+present (`--fp32-dir` and `--fp16-dir` change the locations). It builds its
+sessions through `Sam3ONNXInference`, so each device runs each component on
+exactly the execution providers used in production: everything on the GPU for
+`cuda`, the image encoder and decoder on CoreML MLProgram (CPU and GPU
+compute) with the text encoder on CPU for `coreml`, and everything on CPU for
+`cpu`. By default only the best available device is benchmarked, so the image
+encoder never runs on CPU unless `--device cpu` is requested explicitly
+(`--device` may be repeated).
 
-It uses the `text_1` prompt for each of the three test images. For each provider
+It uses the `text_1` prompt for each of the three test images. For each device
 and model variant, it loads fresh sessions for each image and averages the first
 inference times. It then uses the last sessions for one warmup pass and three
 measured passes over the images; `--warmups` and `--repetitions` change these
@@ -83,10 +87,12 @@ and postprocessing. Component times cover ONNX Runtime calls only.
 A separate profiled inference reports the number of distinct executed runtime
 nodes assigned to each provider per component. Fused nodes count as one, so
 these counts are not counts of the original ONNX operators or a complete static
-graph inventory. Profiling is excluded from timed runs. The CSV records requested
-and session-reported providers, hardware details (CPU model such as "Apple M2
-Pro", core count, memory, and NVIDIA GPU name when `nvidia-smi` is available),
-timings, node counts, and failures. Results are written under `tests/benchmarks/`
+graph inventory. Profiling is excluded from timed runs. The CSV records the
+model variant (the models directory name, e.g. `onnx_graph_opt_fp16`), device,
+per-component session providers and executed-node counts, hardware details (CPU
+model such as "Apple M2 Pro", core count, memory, and NVIDIA GPU name when
+`nvidia-smi` is available), timings, and failures. Results are written under
+`tests/benchmarks/`
 as `sam3_benchmark_[platform]_[cpu]_[gpu]_[timestamp].csv`, with the GPU segment
 omitted when it repeats the CPU (integrated graphics). If loading all three
 components takes longer than 20 seconds (`--load-timeout`), the test is aborted
@@ -96,27 +102,16 @@ Session creation does not
 clear OS or provider caches; cold timings are first calls on fresh sessions, not
 necessarily a cold machine. Incomplete model sets are skipped with a message.
 
-### CoreML
+### Devices
 
-To use CoreML, pass `device="coreml"` and the model paths from
-`outputs/onnx_graph_opt_fp16` to `Sam3ONNXInference`. The image encoder and decoder
-use CoreML MLProgram with CPU and GPU compute; the text encoder uses CPU,
-which matches CoreML's speed for it without the compile cost. CoreML must be
-available in ONNX Runtime. The standard `device="cuda"` path is unchanged.
-
-To benchmark with CoreML:
-
-```bash
-python tests/benchmark.py --fp16-dir outputs/onnx_graph_opt_fp16 \
-  --provider CoreMLExecutionProvider --coreml-model-format MLProgram \
-  --coreml-compute-units CPUAndGPU --fixed-shapes
-```
-
-`--fixed-shapes` applies ONNX Runtime session overrides; it does not change the
-exported files. The benchmark uses batch size one and one no-box placeholder.
-Provider format and shape settings are recorded in the CSV. Like the inference
-API, the benchmark always runs the text encoder on CPU; the image encoder and
-decoder use the requested provider with CPU fallback.
+`Sam3ONNXInference` picks the best available device automatically (`cuda`,
+then `coreml`, then `cpu`); pass `device=` to override. On CoreML the image
+encoder and decoder use MLProgram with CPU and GPU compute while the text
+encoder runs on CPU, which matches CoreML's speed for it without the compile
+cost. If a requested accelerator is unavailable or fails to initialize, a
+`RuntimeError` is raised rather than silently falling back to CPU. The engine
+logs device selection, per-component providers, and load times through the
+standard `logging` module (logger `exportsam3.onnx_inference`).
 
 ## Inference Example
 
@@ -138,14 +133,13 @@ output_path = project_root / 'plants_annotated.jpg'
 text_prompt = 'plants in pots'
 
 providers = ort.get_available_providers()
-device = 'cuda' if 'CUDAExecutionProvider' in providers else 'cpu'
 
 engine = Sam3ONNXInference(
 	vision_encoder_path=str(models_dir / 'sam3_image_encoder_fp16.onnx'),
 	text_encoder_path=str(models_dir / 'sam3_text_encoder_fp16.onnx'),
 	decoder_path=str(models_dir / 'sam3_decoder_fp16.onnx'),
 	bpe_path=str(bpe_path),
-	device=device,
+	# device defaults to the best available: cuda, then coreml, then cpu
 )
 
 image = np.array(Image.open(image_path).convert('RGB'))

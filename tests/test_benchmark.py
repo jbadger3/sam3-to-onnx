@@ -283,3 +283,37 @@ def test_hardware_info_reports_local_machine():
     if sys.platform == "darwin":
         assert info["cpu_model"].startswith("Apple")
         assert int(info["memory_gb"]) >= 1
+
+
+def test_load_timeout_records_failed_row(tmp_path, benchmark_data):
+    model_dir, data = benchmark_data
+    output = tmp_path / "output"
+    result = subprocess.run(
+        [sys.executable, str(Path(benchmark.__file__)), "--standard-dir", str(model_dir),
+         "--mixed-dir", str(tmp_path / "missing"), "--data-dir", str(data),
+         "--output-dir", str(output), "--provider", "CPUExecutionProvider",
+         "--load-timeout", "0"],
+        text=True, capture_output=True,
+    )
+    assert result.returncode != 0
+    assert "exceeds the 0 s budget" in result.stderr
+    with next(output.glob("*.csv")).open(newline="") as file:
+        rows = list(csv.DictReader(file))
+    assert len(rows) == 1
+    assert rows[0]["status"] == "failed"
+    assert "budget" in rows[0]["error"]
+    assert not rows[0]["mean_warm_ms"]
+
+
+def test_output_filename_includes_cpu_and_optional_gpu():
+    timestamp = benchmark.datetime(2026, 1, 2, 3, 4, 5, 678901, tzinfo=benchmark.timezone.utc)
+    cuda = {"cpu_model": "AMD Ryzen Threadripper 2950X", "gpu_name": "NVIDIA GeForce RTX 3090"}
+    apple = {"cpu_model": "Apple M2 Pro", "gpu_name": "Apple M2 Pro (integrated)"}
+    system = benchmark.platform.system()
+    assert benchmark.output_filename(cuda, timestamp) == (
+        f"sam3_benchmark_{system}_AMD-Ryzen-Threadripper-2950X_NVIDIA-GeForce-RTX-3090_"
+        "20260102T030405_678901Z.csv"
+    )
+    assert benchmark.output_filename(apple, timestamp) == (
+        f"sam3_benchmark_{system}_Apple-M2-Pro_20260102T030405_678901Z.csv"
+    )

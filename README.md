@@ -106,8 +106,13 @@ these counts are not counts of the original ONNX operators or a complete static
 graph inventory. Profiling is excluded from timed runs. The CSV records requested
 and session-reported providers, hardware details (CPU model such as "Apple M2
 Pro", core count, memory, and NVIDIA GPU name when `nvidia-smi` is available),
-timings, node counts, and failures in a
-timestamped file under `tests/benchmarks/`. Session creation does not
+timings, node counts, and failures. Results are written under `tests/benchmarks/`
+as `sam3_benchmark_[platform]_[cpu]_[gpu]_[timestamp].csv`, with the GPU segment
+omitted when it repeats the CPU (integrated graphics). If loading all three
+components takes longer than 20 seconds (`--load-timeout`), the test is aborted
+and recorded as a `failed` row with blank timings; the budget is checked after
+each component load, so it cannot interrupt a single load already in progress.
+Session creation does not
 clear OS or provider caches; cold timings are first calls on fresh sessions, not
 necessarily a cold machine. Incomplete model sets are skipped with a message.
 

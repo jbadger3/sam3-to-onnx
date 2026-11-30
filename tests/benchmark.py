@@ -5,6 +5,7 @@ import csv
 import json
 import os
 import platform
+import re
 import subprocess
 import sys
 import tempfile
@@ -28,6 +29,11 @@ from exportsam3.text_tokenizer import SimpleTokenizer
 
 COMPONENTS = ("image_encoder", "text_encoder", "decoder")
 CPU = "CPUExecutionProvider"
+DEFAULT_LOAD_TIMEOUT_S = 20.0
+
+
+class LoadTimeoutError(RuntimeError):
+    """All model components did not load within the time budget."""
 FIELDS = (
     "timestamp_utc", "platform", "machine", "cpu_model", "cpu_cores", "memory_gb",
     "gpu_name", "onnxruntime_version", "variant",
@@ -120,6 +126,11 @@ def parse_args():
         "--fixed-shapes", action="store_true",
         help="Specialize the exported batch and num_boxes dimensions to 1",
     )
+    parser.add_argument(
+        "--load-timeout", type=float, default=DEFAULT_LOAD_TIMEOUT_S,
+        help="Abort a test and record it as failed when loading all components "
+             f"takes longer than this many seconds (default: {DEFAULT_LOAD_TIMEOUT_S:.0f})",
+    )
     return parser.parse_args()
 
 
@@ -143,7 +154,7 @@ def load_samples(data_dir):
 class BenchmarkInference(Sam3ONNXInference):
     def __init__(self, paths, providers, tokenizer, profile_dir=None,
                  coreml_model_format="NeuralNetwork", fixed_shapes=False,
-                 coreml_compute_units="ALL"):
+                 coreml_compute_units="ALL", load_timeout_s=None):
         self.tokenizer = tokenizer
         self.sessions = {}
         self.load_ms = {}
@@ -166,6 +177,12 @@ class BenchmarkInference(Sam3ONNXInference):
             ]
             session = ort.InferenceSession(str(paths[component]), sess_options=options, providers=session_providers)
             self.load_ms[component] = (perf_counter() - start) * 1000
+            total_load_s = sum(self.load_ms.values()) / 1000
+            if load_timeout_s is not None and total_load_s > load_timeout_s:
+                raise LoadTimeoutError(
+                    f"Loading aborted after {component}: {total_load_s:.1f} s total "
+                    f"exceeds the {load_timeout_s:.0f} s budget"
+                )
             session.disable_fallback()
             if component_providers[0] not in session.get_providers():
                 raise RuntimeError(f"{component}: requested provider {component_providers[0]} was not initialized")
@@ -208,11 +225,11 @@ class BenchmarkInference(Sam3ONNXInference):
 
 
 def profile_counts(paths, providers, tokenizer, sample, coreml_model_format, fixed_shapes,
-                   coreml_compute_units):
+                   coreml_compute_units, load_timeout_s=None):
     with tempfile.TemporaryDirectory(prefix="sam3-benchmark-profile-") as directory:
         engine = BenchmarkInference(
             paths, providers, tokenizer, Path(directory), coreml_model_format, fixed_shapes,
-            coreml_compute_units,
+            coreml_compute_units, load_timeout_s,
         )
         engine.run(*sample)
         counts = {}
@@ -232,7 +249,8 @@ def profile_counts(paths, providers, tokenizer, sample, coreml_model_format, fix
 
 
 def benchmark(paths, providers, tokenizer, samples, warmups, repetitions,
-              coreml_model_format="NeuralNetwork", fixed_shapes=False, coreml_compute_units="ALL"):
+              coreml_model_format="NeuralNetwork", fixed_shapes=False, coreml_compute_units="ALL",
+              load_timeout_s=None):
     cold = {name: [] for name in (*COMPONENTS, "round_trip")}
     loads = {name: [] for name in COMPONENTS}
     reported = {}
@@ -242,6 +260,7 @@ def benchmark(paths, providers, tokenizer, samples, warmups, repetitions,
         engine = BenchmarkInference(
             paths, providers, tokenizer, coreml_model_format=coreml_model_format,
             fixed_shapes=fixed_shapes, coreml_compute_units=coreml_compute_units,
+            load_timeout_s=load_timeout_s,
         )
         for component in COMPONENTS:
             loads[component].append(engine.load_ms[component])
@@ -264,9 +283,23 @@ def benchmark(paths, providers, tokenizer, samples, warmups, repetitions,
     height, width = engine.image_height, engine.image_width
     del engine
     counts = profile_counts(
-        paths, providers, tokenizer, samples[0], coreml_model_format, fixed_shapes, coreml_compute_units
+        paths, providers, tokenizer, samples[0], coreml_model_format, fixed_shapes,
+        coreml_compute_units, load_timeout_s,
     )
     return loads, cold, warm, reported, counts, height, width
+
+
+def sanitize_name(value):
+    return re.sub(r"[^A-Za-z0-9]+", "-", value).strip("-")
+
+
+def output_filename(hardware, timestamp):
+    parts = [platform.system(), hardware["cpu_model"]]
+    gpu = hardware["gpu_name"]
+    if gpu and not gpu.startswith(hardware["cpu_model"]):
+        parts.append(gpu)
+    names = "_".join(name for name in (sanitize_name(part) for part in parts) if name)
+    return f"sam3_benchmark_{names}_{timestamp:%Y%m%dT%H%M%S_%fZ}.csv"
 
 
 def main():
@@ -283,7 +316,7 @@ def main():
     hardware = hardware_info()
     timestamp = datetime.now(timezone.utc)
     args.output_dir.mkdir(parents=True, exist_ok=True)
-    output = args.output_dir / f"sam3_benchmark_{platform.system()}_{timestamp:%Y%m%dT%H%M%S_%fZ}.csv"
+    output = args.output_dir / output_filename(hardware, timestamp)
     errors = 0
     completed = 0
     with output.open("x", newline="") as file:
@@ -317,6 +350,7 @@ def main():
                     loads, cold, warm, reported, counts, height, width = benchmark(
                         paths, ordered, tokenizer, samples, args.warmups, args.repetitions,
                         args.coreml_model_format, args.fixed_shapes, args.coreml_compute_units,
+                        args.load_timeout,
                     )
                 except (RuntimeError, ValueError, OSError, ort_errors.Fail,
                         ort_errors.InvalidArgument, ort_errors.RuntimeException,
@@ -324,8 +358,9 @@ def main():
                         ort_errors.InvalidProtobuf, ort_errors.NotFound,
                         ort_errors.EPFail, ort_errors.NotImplemented) as error:
                     errors += 1
+                    status = "failed" if isinstance(error, LoadTimeoutError) else "error"
                     print(f"Failed {variant} / {provider}: {error}", file=sys.stderr)
-                    writer.writerow({**common, "status": "error", "error": str(error)})
+                    writer.writerow({**common, "status": status, "error": str(error)})
                     file.flush()
                     continue
                 for component in (*COMPONENTS, "round_trip"):

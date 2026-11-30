@@ -5,9 +5,6 @@
 
 import argparse
 import math
-import tempfile
-from contextlib import nullcontext
-from copy import copy
 from pathlib import Path
 
 import torch
@@ -16,6 +13,13 @@ import torchvision
 
 from transformers.masking_utils import create_bidirectional_mask
 from transformers.models.sam3.modeling_sam3 import Sam3Model, Sam3ViTRotaryEmbedding
+
+from copy import copy
+
+try:
+    from .graph_transforms import WindowLayer5D, prepare_optimized_model
+except ImportError:
+    from graph_transforms import WindowLayer5D, prepare_optimized_model
 
 
 def compute_sine_position_encoding(
@@ -59,62 +63,6 @@ def compute_sine_position_encoding(
     return torch.cat((pos_y, pos_x), dim=3).permute(0, 3, 1, 2)
 
 
-def partition_windows_5d(hidden_states: torch.Tensor, window_size: int):
-    batch, height, width, channels = hidden_states.shape
-    pad_height = (window_size - height % window_size) % window_size
-    pad_width = (window_size - width % window_size) % window_size
-    if pad_height or pad_width:
-        hidden_states = nn.functional.pad(hidden_states, (0, 0, 0, pad_width, 0, pad_height))
-    padded_height, padded_width = height + pad_height, width + pad_width
-    hidden_states = hidden_states.reshape(
-        batch * (padded_height // window_size),
-        window_size,
-        padded_width // window_size,
-        window_size,
-        channels,
-    )
-    windows = hidden_states.permute(0, 2, 1, 3, 4).reshape(
-        -1, window_size, window_size, channels
-    )
-    return windows, (padded_height, padded_width)
-
-
-def unpartition_windows_5d(windows: torch.Tensor, window_size: int, padded_shape, image_shape):
-    padded_height, padded_width = padded_shape
-    height, width = image_shape
-    channels = windows.shape[-1]
-    windows = windows.reshape(
-        -1, padded_width // window_size, window_size, window_size, channels
-    )
-    hidden_states = windows.permute(0, 2, 1, 3, 4).reshape(
-        -1, padded_height, padded_width, channels
-    )
-    return hidden_states[:, :height, :width, :].contiguous()
-
-
-class CoreMLWindowLayer(nn.Module):
-    def __init__(self, layer: nn.Module):
-        super().__init__()
-        self.layer = layer
-
-    def forward(self, hidden_states: torch.Tensor):
-        layer = self.layer
-        residual = hidden_states
-        hidden_states = layer.layer_norm1(hidden_states)
-        height, width = hidden_states.shape[1:3]
-        hidden_states, padded_shape = partition_windows_5d(hidden_states, layer.window_size)
-        if hasattr(layer, "position_ids"):
-            positions = layer.rotary_emb(hidden_states, layer.position_ids)
-        else:
-            positions = layer.rotary_emb()
-        hidden_states, _ = layer.attention(hidden_states, positions)
-        hidden_states = unpartition_windows_5d(
-            hidden_states, layer.window_size, padded_shape, (height, width)
-        )
-        hidden_states = residual + hidden_states
-        return hidden_states + layer.dropout(layer.mlp(layer.layer_norm2(hidden_states)))
-
-
 class VisionEncoderWrapper(nn.Module):
     def __init__(
         self,
@@ -122,7 +70,7 @@ class VisionEncoderWrapper(nn.Module):
         device: str = "cpu",
         image_height: int = 504,
         image_width: int = 896,
-        coreml_compatible: bool = False,
+        use_graph_transform_optimizations: bool = True,
     ):
         super().__init__()
 
@@ -157,9 +105,9 @@ class VisionEncoderWrapper(nn.Module):
                     scale=rotary_scale,
                 ).to(device)
 
-        if coreml_compatible:
+        if use_graph_transform_optimizations:
             self.layers = nn.ModuleList(
-                CoreMLWindowLayer(layer) if layer.window_size else layer
+                WindowLayer5D(layer) if layer.window_size else layer
                 for layer in self.layers
             )
 
@@ -465,6 +413,17 @@ class DecoderWithGeometryWrapper(nn.Module):
         )
 
 
+def apply_graph_transforms(model_path: Path, dimension_overrides: dict, expected_rotary_negations: int):
+    """Run the post-export graph transforms on a model, replacing it in place."""
+    optimized_path = model_path.with_suffix(".optimized.onnx")
+    optimized_path.unlink(missing_ok=True)
+    count = prepare_optimized_model(
+        model_path, optimized_path, dimension_overrides, expected_rotary_negations
+    )
+    optimized_path.replace(model_path)
+    print(f"Applied graph transforms: {count} Gemm nodes, dimensions {dimension_overrides}.")
+
+
 def export_vision_encoder(
     model: Sam3Model,
     output_dir: Path,
@@ -472,12 +431,12 @@ def export_vision_encoder(
     image_height: int = 1008,
     image_width: int = 1008,
     use_external_data: bool = False,
-    coreml_compatible: bool = False,
+    use_graph_transform_optimizations: bool = True,
 ):
     wrapper = (
         VisionEncoderWrapper(
             model, device=device, image_height=image_height, image_width=image_width,
-            coreml_compatible=coreml_compatible,
+            use_graph_transform_optimizations=use_graph_transform_optimizations,
         )
         .to(device)
         .eval()
@@ -485,43 +444,29 @@ def export_vision_encoder(
     print(f"Exporting vision encoder...")
     model_name = "sam3_image_encoder.onnx"
     model_path = output_dir / model_name
-    temp_context = (
-        tempfile.TemporaryDirectory(prefix=".sam3-coreml-export-", dir=output_dir)
-        if coreml_compatible else nullcontext()
+    torch.onnx.export(
+        wrapper,
+        (torch.randn(1, 3, image_height, image_width, device=device),),
+        str(model_path),
+        input_names=["images"],
+        output_names=["fpn_feat_0", "fpn_feat_1", "fpn_feat_2", "fpn_pos_2"],
+        opset_version=17,
+        do_constant_folding=True,
+        dynamo=False,
+        dynamic_axes={
+            "images": {0: "batch"},
+            "fpn_feat_0": {0: "batch"},
+            "fpn_feat_1": {0: "batch"},
+            "fpn_feat_2": {0: "batch"},
+            "fpn_pos_2": {0: "batch"},
+        },
     )
-    with temp_context as directory:
-        export_path = Path(directory) / model_name if directory else model_path
-        torch.onnx.export(
-            wrapper,
-            (torch.randn(1, 3, image_height, image_width, device=device),),
-            str(export_path),
-            input_names=["images"],
-            output_names=["fpn_feat_0", "fpn_feat_1", "fpn_feat_2", "fpn_pos_2"],
-            opset_version=17,
-            do_constant_folding=True,
-            dynamo=False,
-            dynamic_axes={
-                "images": {0: "batch"},
-                "fpn_feat_0": {0: "batch"},
-                "fpn_feat_1": {0: "batch"},
-                "fpn_feat_2": {0: "batch"},
-                "fpn_pos_2": {0: "batch"},
-            },
+    if use_graph_transform_optimizations:
+        apply_graph_transforms(
+            model_path, {"batch": 1}, expected_rotary_negations=2 * len(wrapper.layers)
         )
-        if coreml_compatible:
-            if __package__:
-                from .coreml_optimization import prepare_coreml_vision_model
-            else:
-                from coreml_optimization import prepare_coreml_vision_model
-
-            optimized_path = export_path.with_name("optimized.onnx")
-            count = prepare_coreml_vision_model(
-                export_path, optimized_path, expected_rotary_negations=2 * len(wrapper.layers)
-            )
-            optimized_path.replace(model_path)
-            print(f"Prepared {count} Gemm nodes for CoreML (batch size 1).")
     print(f"Vision encoder export complete.  Model saved to {output_dir / 'sam3_image_encoder.onnx'}")
-    if use_external_data and not coreml_compatible:
+    if use_external_data and not use_graph_transform_optimizations:
         print("Creating external data for vision encoder...")
         import onnx
         onnx_model = onnx.load_model(str(model_path))
@@ -534,51 +479,35 @@ def export_text_encoder(
         output_dir: Path, 
         device: str = "cuda",
         use_external_data: bool = False,
-        coreml_compatible: bool = False,
+        use_graph_transform_optimizations: bool = True,
 ):
     wrapper = TextEncoderWrapper(model).to(device).eval()
     model_name = "sam3_text_encoder.onnx"
     model_path = output_dir / model_name
     print(f"Exporting text encoder...")
-    temp_context = (
-        tempfile.TemporaryDirectory(prefix=".sam3-coreml-export-", dir=output_dir)
-        if coreml_compatible else nullcontext()
+    torch.onnx.export(
+        wrapper,
+        (
+            torch.randint(0, 49408, (1, 32), device=device, dtype=torch.long),
+            torch.ones(1, 32, dtype=torch.long, device=device),
+        ),
+        str(model_path),
+        input_names=["input_ids", "attention_mask"],
+        output_names=["text_features", "text_mask"],
+        opset_version=17,
+        do_constant_folding=True,
+        dynamo=False,
+        dynamic_axes={
+            "input_ids": {0: "batch"},
+            "attention_mask": {0: "batch"},
+            "text_features": {0: "batch"},
+            "text_mask": {0: "batch"},
+        },
     )
-    with temp_context as directory:
-        export_path = Path(directory) / model_name if directory else model_path
-        torch.onnx.export(
-            wrapper,
-            (
-                torch.randint(0, 49408, (1, 32), device=device, dtype=torch.long),
-                torch.ones(1, 32, dtype=torch.long, device=device),
-            ),
-            str(export_path),
-            input_names=["input_ids", "attention_mask"],
-            output_names=["text_features", "text_mask"],
-            opset_version=17,
-            do_constant_folding=True,
-            dynamo=False,
-            dynamic_axes={
-                "input_ids": {0: "batch"},
-                "attention_mask": {0: "batch"},
-                "text_features": {0: "batch"},
-                "text_mask": {0: "batch"},
-            },
-        )
-        if coreml_compatible:
-            if __package__:
-                from .coreml_optimization import prepare_coreml_model
-            else:
-                from coreml_optimization import prepare_coreml_model
-
-            optimized_path = export_path.with_name("optimized.onnx")
-            count = prepare_coreml_model(
-                export_path, optimized_path, {"batch": 1}, expected_rotary_negations=0
-            )
-            optimized_path.replace(model_path)
-            print(f"Prepared {count} Gemm nodes for CoreML (batch size 1).")
+    if use_graph_transform_optimizations:
+        apply_graph_transforms(model_path, {"batch": 1}, expected_rotary_negations=0)
     print(f"Text encoder export complete.  Model saved to {output_dir / 'sam3_text_encoder.onnx'}")
-    if use_external_data and not coreml_compatible:
+    if use_external_data and not use_graph_transform_optimizations:
         print("Creating external data for text encoder...")
         import onnx
         onnx_model = onnx.load_model(str(model_path))
@@ -593,7 +522,7 @@ def export_decoder(
     image_height: int = 1008,
     image_width: int = 1008,
     use_external_data: bool = False,
-    coreml_compatible: bool = False,
+    use_graph_transform_optimizations: bool = True,
 ):
     wrapper = DecoderWithGeometryWrapper(model).to(device).eval()
 
@@ -606,69 +535,54 @@ def export_decoder(
     print(f"Exporting decoder...")
     model_name = "sam3_decoder.onnx"
     model_path = output_dir / model_name
-    temp_context = (
-        tempfile.TemporaryDirectory(prefix=".sam3-coreml-export-", dir=output_dir)
-        if coreml_compatible else nullcontext()
+    torch.onnx.export(
+        wrapper,
+        (
+            torch.randn(1, 256, fpn0_h, fpn0_w, device=device),
+            torch.randn(1, 256, fpn1_h, fpn1_w, device=device),
+            torch.randn(1, 256, fpn2_h, fpn2_w, device=device),
+            torch.randn(1, 256, fpn2_h, fpn2_w, device=device),
+            torch.randn(1, 32, 256, device=device),
+            torch.ones(1, 32, dtype=torch.bool, device=device),
+            torch.rand(1, 5, 4, device=device),
+            torch.ones(1, 5, dtype=torch.long, device=device),
+        ),
+        str(model_path),
+        input_names=[
+            "fpn_feat_0",
+            "fpn_feat_1",
+            "fpn_feat_2",
+            "fpn_pos_2",
+            "text_features",
+            "text_mask",
+            "input_boxes",
+            "input_boxes_labels",
+        ],
+        output_names=["pred_masks", "pred_boxes", "pred_logits", "presence_logits"],
+        opset_version=17,
+        do_constant_folding=True,
+        dynamo=False,
+        dynamic_axes={
+            "fpn_feat_0": {0: "batch"},
+            "fpn_feat_1": {0: "batch"},
+            "fpn_feat_2": {0: "batch"},
+            "fpn_pos_2": {0: "batch"},
+            "text_features": {0: "batch"},
+            "text_mask": {0: "batch"},
+            "input_boxes": {0: "batch", 1: "num_boxes"},
+            "input_boxes_labels": {0: "batch", 1: "num_boxes"},
+            "pred_masks": {0: "batch"},
+            "pred_boxes": {0: "batch"},
+            "pred_logits": {0: "batch"},
+            "presence_logits": {0: "batch"},
+        },
     )
-    with temp_context as directory:
-        export_path = Path(directory) / model_name if directory else model_path
-        torch.onnx.export(
-            wrapper,
-            (
-                torch.randn(1, 256, fpn0_h, fpn0_w, device=device),
-                torch.randn(1, 256, fpn1_h, fpn1_w, device=device),
-                torch.randn(1, 256, fpn2_h, fpn2_w, device=device),
-                torch.randn(1, 256, fpn2_h, fpn2_w, device=device),
-                torch.randn(1, 32, 256, device=device),
-                torch.ones(1, 32, dtype=torch.bool, device=device),
-                torch.rand(1, 5, 4, device=device),
-                torch.ones(1, 5, dtype=torch.long, device=device),
-            ),
-            str(export_path),
-            input_names=[
-                "fpn_feat_0",
-                "fpn_feat_1",
-                "fpn_feat_2",
-                "fpn_pos_2",
-                "text_features",
-                "text_mask",
-                "input_boxes",
-                "input_boxes_labels",
-            ],
-            output_names=["pred_masks", "pred_boxes", "pred_logits", "presence_logits"],
-            opset_version=17,
-            do_constant_folding=True,
-            dynamo=False,
-            dynamic_axes={
-                "fpn_feat_0": {0: "batch"},
-                "fpn_feat_1": {0: "batch"},
-                "fpn_feat_2": {0: "batch"},
-                "fpn_pos_2": {0: "batch"},
-                "text_features": {0: "batch"},
-                "text_mask": {0: "batch"},
-                "input_boxes": {0: "batch", 1: "num_boxes"},
-                "input_boxes_labels": {0: "batch", 1: "num_boxes"},
-                "pred_masks": {0: "batch"},
-                "pred_boxes": {0: "batch"},
-                "pred_logits": {0: "batch"},
-                "presence_logits": {0: "batch"},
-            },
+    if use_graph_transform_optimizations:
+        apply_graph_transforms(
+            model_path, {"batch": 1, "num_boxes": 1}, expected_rotary_negations=0
         )
-        if coreml_compatible:
-            if __package__:
-                from .coreml_optimization import prepare_coreml_model
-            else:
-                from coreml_optimization import prepare_coreml_model
-
-            optimized_path = export_path.with_name("optimized.onnx")
-            count = prepare_coreml_model(
-                export_path, optimized_path, {"batch": 1, "num_boxes": 1},
-                expected_rotary_negations=0,
-            )
-            optimized_path.replace(model_path)
-            print(f"Prepared {count} Gemm nodes for CoreML (batch size 1, one box slot).")
     print(f"Decoder export complete.  Model saved to {output_dir / 'sam3_decoder.onnx'}")
-    if use_external_data and not coreml_compatible:
+    if use_external_data and not use_graph_transform_optimizations:
         print("Creating external data for decoder...")
         import onnx
         onnx_model = onnx.load_model(str(model_path))
@@ -686,7 +600,14 @@ def main():
     parser.add_argument("--device", type=str, default="cuda")
     parser.add_argument("--image-height", type=int, default=1008)
     parser.add_argument("--image-width", type=int, default=1008)
-    parser.add_argument("--coreml-compatible", action="store_true", help="Export CoreML-optimized models with batch size 1 (vision, text, and decoder)")
+    parser.add_argument(
+        "--use-graph-transform-optimizations", action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Apply the graph transforms from graph_transforms.py: rank-5 window "
+             "attention, transposed Gemm weights, and rotary Neg rewrites, with "
+             "batch (and decoder num_boxes) fixed to 1. Dramatically faster on "
+             "CoreML and NVIDIA GPUs. Disable for dynamic-batch models.",
+    )
     parser.add_argument("--output-dir", type=Path, default=None)
     args = parser.parse_args()
 
@@ -696,7 +617,9 @@ def main():
     if args.image_height % 14 != 0 or args.image_width % 14 != 0:
         raise ValueError("image_height and image_width must be multiples of 14")
 
-    output_dir = args.output_dir or Path("outputs") / ("onnx_coreml" if args.coreml_compatible else "onnx")
+    output_dir = args.output_dir or Path("outputs") / (
+        "onnx_graph_opt" if args.use_graph_transform_optimizations else "onnx"
+    )
     output_dir.mkdir(parents=True, exist_ok=True)
 
     model = Sam3Model.from_pretrained("facebook/sam3").to(args.device).eval()
@@ -713,7 +636,7 @@ def main():
                     image_height=args.image_height,
                     image_width=args.image_width,
                     use_external_data=args.use_external_data,
-                    coreml_compatible=args.coreml_compatible,
+                    use_graph_transform_optimizations=args.use_graph_transform_optimizations,
                 )
             elif m == "text":
                 export_text_encoder(
@@ -721,7 +644,7 @@ def main():
                     output_dir, 
                     args.device, 
                     use_external_data=args.use_external_data,
-                    coreml_compatible=args.coreml_compatible)
+                    use_graph_transform_optimizations=args.use_graph_transform_optimizations)
             elif m == "decoder":
                 export_decoder(
                     model,
@@ -730,7 +653,7 @@ def main():
                     image_height=args.image_height,
                     image_width=args.image_width,
                     use_external_data=args.use_external_data,
-                    coreml_compatible=args.coreml_compatible,
+                    use_graph_transform_optimizations=args.use_graph_transform_optimizations,
                 )
 
 

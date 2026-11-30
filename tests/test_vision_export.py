@@ -10,9 +10,8 @@ from transformers.models.sam3.configuration_sam3 import Sam3ViTConfig, Sam3Visio
 from transformers.models.sam3.modeling_sam3 import Sam3VisionModel, window_partition, window_unpartition
 
 import exportsam3.export_sam3 as exporter
-from exportsam3.export_sam3 import (
-    VisionEncoderWrapper, export_vision_encoder, partition_windows_5d, unpartition_windows_5d,
-)
+from exportsam3.export_sam3 import VisionEncoderWrapper, export_vision_encoder
+from exportsam3.graph_transforms import partition_windows_5d, unpartition_windows_5d
 
 
 def make_model():
@@ -84,8 +83,13 @@ def test_legacy_rotary_constructor(monkeypatch):
 
 def test_vision_onnx_export_rectangular(tmp_path):
     model = make_model()
-    export_vision_encoder(model, tmp_path, device="cpu", image_height=16, image_width=24)
-    wrapper = VisionEncoderWrapper(model, image_height=16, image_width=24).eval()
+    export_vision_encoder(
+        model, tmp_path, device="cpu", image_height=16, image_width=24,
+        use_graph_transform_optimizations=False,
+    )
+    wrapper = VisionEncoderWrapper(
+        model, image_height=16, image_width=24, use_graph_transform_optimizations=False
+    ).eval()
     images = torch.randn(2, 3, 16, 24)
     with torch.no_grad():
         expected = wrapper(images)
@@ -112,11 +116,13 @@ def test_coreml_window_layout_matches_transformers(batch, height, width):
 
 
 @pytest.mark.parametrize(("height", "width"), [(16, 24), (20, 28)])
-def test_coreml_vision_export_matches_original(tmp_path, height, width):
+def test_optimized_vision_export_matches_original(tmp_path, height, width):
     model = make_model()
-    original = VisionEncoderWrapper(model, image_height=height, image_width=width).eval()
+    original = VisionEncoderWrapper(
+        model, image_height=height, image_width=width, use_graph_transform_optimizations=False
+    ).eval()
     optimized = VisionEncoderWrapper(
-        model, image_height=height, image_width=width, coreml_compatible=True
+        model, image_height=height, image_width=width, use_graph_transform_optimizations=True
     ).eval()
     images = torch.randn(2, 3, height, width)
     with torch.no_grad():
@@ -127,7 +133,7 @@ def test_coreml_vision_export_matches_original(tmp_path, height, width):
 
     export_vision_encoder(
         model, tmp_path, device="cpu", image_height=height, image_width=width,
-        coreml_compatible=True, use_external_data=True,
+        use_graph_transform_optimizations=True, use_external_data=True,
     )
     assert not (tmp_path / "sam3_image_encoder.onnx.data").exists()
     exported = onnx.load(tmp_path / "sam3_image_encoder.onnx")
@@ -152,8 +158,8 @@ def test_coreml_vision_export_matches_original(tmp_path, height, width):
         session.run(None, {"images": images.numpy()})
 
 
-@pytest.mark.parametrize(("coreml", "expected_dir"), [(False, "onnx"), (True, "onnx_coreml")])
-def test_export_cli_selects_separate_output_directory(monkeypatch, tmp_path, coreml, expected_dir):
+@pytest.mark.parametrize(("optimized", "expected_dir"), [(False, "onnx"), (True, "onnx_graph_opt")])
+def test_export_cli_selects_separate_output_directory(monkeypatch, tmp_path, optimized, expected_dir):
     class Model:
         def to(self, device):
             return self
@@ -166,9 +172,9 @@ def test_export_cli_selects_separate_output_directory(monkeypatch, tmp_path, cor
     monkeypatch.setattr(exporter.Sam3Model, "from_pretrained", lambda *args: Model())
     monkeypatch.setattr(exporter, "export_vision_encoder", lambda model, output, *args, **kwargs: calls.append((output, kwargs)))
     args = ["export_sam3.py", "--module", "vision", "--device", "cpu"]
-    if coreml:
-        args.append("--coreml-compatible")
+    if not optimized:
+        args.append("--no-use-graph-transform-optimizations")
     monkeypatch.setattr(sys, "argv", args)
     exporter.main()
     assert calls[0][0] == tmp_path.joinpath("outputs", expected_dir).relative_to(tmp_path)
-    assert calls[0][1]["coreml_compatible"] is coreml
+    assert calls[0][1]["use_graph_transform_optimizations"] is optimized

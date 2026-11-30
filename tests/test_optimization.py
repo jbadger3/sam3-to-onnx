@@ -3,7 +3,8 @@ import onnx
 import onnxruntime as ort
 from onnx import TensorProto, helper, numpy_helper
 
-from exportsam3.optimization import convert_model_to_float16_for_coreml, detach_initializer_outputs
+from exportsam3.graph_transforms import detach_initializer_outputs
+from exportsam3.optimization import convert_model_to_float16_for_coreml
 
 
 def test_detach_initializer_outputs_preserves_values():

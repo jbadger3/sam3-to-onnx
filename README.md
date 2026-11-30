@@ -27,21 +27,21 @@ To create the ONNX models run:
 python exportsam3/export_sam3.py --all
 ```
 
-This will export all 3 model components that you need to run inference (image encoder, text encoder, decoder) saving them in outputs/onnx
+This will export all 3 model components that you need to run inference (image
+encoder, text encoder, decoder), saving them in `outputs/onnx_graph_opt`. By
+default the export applies the graph transforms from
+`exportsam3/graph_transforms.py`: rank-5 window partitioning in the image
+encoder, constant-weight Gemm fusion with transposed weights, and a rotary
+operation rewrite. These dramatically speed up inference on both CoreML and
+NVIDIA GPUs, fix the batch size (and decoder `num_boxes`) to one, and keep
+weights inline, including when `--use-external-data` is set. Each transform is
+documented in `graph_transforms.py`.
 
-For CoreML, export a separate set of optimized, batch-one models:
+For dynamic batch sizes, export un-transformed models to `outputs/onnx`:
 
 ```bash
-python exportsam3/export_sam3.py --all --device cpu --coreml-compatible
+python exportsam3/export_sam3.py --all --no-use-graph-transform-optimizations
 ```
-
-This writes to `outputs/onnx_coreml` by default. The image encoder uses rank-5
-window partitioning, a CoreML-friendly Gemm layout, and a rotary operation
-rewrite to avoid CPU fallback. The text encoder and decoder also use the Gemm
-layout, which avoids a multi-minute CoreML compile; the decoder additionally
-fixes `num_boxes` to one. All batch sizes are fixed at one and weights are
-inline, including when `--use-external-data` is set. The standard export
-remains dynamic batch and is the recommended path for CUDA.
 
 For additional export options run:
 
@@ -66,7 +66,7 @@ For the CoreML export, use the CoreML-specific conversion instead:
 python exportsam3/optimization.py --coreml
 ```
 
-This reads and writes `outputs/onnx_coreml` by default (override with
+This reads and writes `outputs/onnx_graph_opt` by default (override with
 `--models-dir`/`--output-dir`). The image encoder and decoder are converted
 with a fusion-free float16 pass that keeps each graph in a single CoreML
 partition; the generic recipe fragments CoreML execution and is slower than
@@ -118,16 +118,16 @@ necessarily a cold machine. Incomplete model sets are skipped with a message.
 
 ### CoreML
 
-To use the CoreML export, pass `device="coreml"` and the model paths from
-`outputs/onnx_coreml` to `Sam3ONNXInference`. The image encoder and decoder
+To use CoreML, pass `device="coreml"` and the model paths from
+`outputs/onnx_graph_opt` to `Sam3ONNXInference`. The image encoder and decoder
 use CoreML MLProgram with CPU and GPU compute; the text encoder uses CPU,
 which matches CoreML's speed for it without the compile cost. CoreML must be
 available in ONNX Runtime. The standard `device="cuda"` path is unchanged.
 
-To benchmark the CoreML export:
+To benchmark with CoreML:
 
 ```bash
-python tests/benchmark.py --standard-dir outputs/onnx_coreml \
+python tests/benchmark.py --standard-dir outputs/onnx_graph_opt \
   --provider CoreMLExecutionProvider --coreml-model-format MLProgram \
   --coreml-compute-units CPUAndGPU --fixed-shapes
 ```

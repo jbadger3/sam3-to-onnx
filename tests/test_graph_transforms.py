@@ -4,13 +4,12 @@ import onnxruntime as ort
 import pytest
 from onnx import TensorProto, helper, numpy_helper
 
-from exportsam3.coreml_optimization import (
-    prepare_coreml_model, prepare_coreml_vision_model, rewrite_rotary_negations,
-    transpose_gemm_weights,
+from exportsam3.graph_transforms import (
+    prepare_optimized_model, rewrite_rotary_negations, transpose_gemm_weights,
 )
 
 
-def test_prepare_coreml_model_with_multiple_overrides(tmp_path):
+def test_prepare_optimized_model_with_multiple_overrides(tmp_path):
     weight = numpy_helper.from_array(np.arange(6, dtype=np.float32).reshape(2, 3), "weight")
     bias = numpy_helper.from_array(np.array([1, 2, 3], dtype=np.float32), "bias")
     graph = helper.make_graph(
@@ -25,8 +24,8 @@ def test_prepare_coreml_model_with_multiple_overrides(tmp_path):
     source, output = tmp_path / "source.onnx", tmp_path / "coreml.onnx"
     onnx.save_model(model, source)
     with pytest.raises(ValueError, match="dynamic dimensions"):
-        prepare_coreml_model(source, tmp_path / "partial.onnx", {"batch": 1})
-    assert prepare_coreml_model(source, output, {"batch": 1, "num_boxes": 1}) == 1
+        prepare_optimized_model(source, tmp_path / "partial.onnx", {"batch": 1})
+    assert prepare_optimized_model(source, output, {"batch": 1, "num_boxes": 1}) == 1
     rewritten = onnx.load(output)
     dims = rewritten.graph.input[0].type.tensor_type.shape.dim
     assert [dim.dim_value for dim in dims] == [1, 1, 2]
@@ -117,9 +116,9 @@ def test_prepare_fixed_batch_model_and_preserve_outputs(tmp_path):
     source, output = tmp_path / "source.onnx", tmp_path / "coreml.onnx"
     onnx.save_model(model, source)
     with pytest.raises(ValueError, match="Expected 1 rotary Neg nodes, found 0"):
-        prepare_coreml_vision_model(source, output, expected_rotary_negations=1)
+        prepare_optimized_model(source, output, expected_rotary_negations=1)
     assert not output.exists()
-    assert prepare_coreml_vision_model(source, output) == 1
+    assert prepare_optimized_model(source, output) == 1
     rewritten = onnx.load(output)
     gemm = next(node for node in rewritten.graph.node if node.op_type == "Gemm")
     assert next(attr.i for attr in gemm.attribute if attr.name == "transB") == 1
@@ -129,7 +128,7 @@ def test_prepare_fixed_batch_model_and_preserve_outputs(tmp_path):
     after = ort.InferenceSession(str(output), providers=["CPUExecutionProvider"]).run(None, inputs)
     np.testing.assert_array_equal(before[0], after[0])
     with pytest.raises(FileExistsError):
-        prepare_coreml_vision_model(source, output)
+        prepare_optimized_model(source, output)
 
 
 @pytest.mark.skipif("CUDAExecutionProvider" not in ort.get_available_providers(), reason="CUDA unavailable")

@@ -4,7 +4,7 @@ import onnxruntime as ort
 from onnx import TensorProto, helper, numpy_helper
 
 from exportsam3.graph_transforms import detach_initializer_outputs
-from exportsam3.optimization import convert_model_to_float16_for_coreml
+from exportsam3.optimization import convert_model_to_float16
 
 
 def test_detach_initializer_outputs_preserves_values():
@@ -43,7 +43,7 @@ def test_coreml_float16_conversion_keeps_io_types_and_values(tmp_path):
     model = helper.make_model(graph, opset_imports=[helper.make_opsetid("", 17)], ir_version=10)
     source, target = tmp_path / "source.onnx", tmp_path / "fp16.onnx"
     onnx.save_model(model, source)
-    convert_model_to_float16_for_coreml(source, target)
+    convert_model_to_float16(source, target)
     converted = onnx.load(target)
     onnx.checker.check_model(converted)
     assert all(
@@ -59,14 +59,14 @@ def test_coreml_float16_conversion_keeps_io_types_and_values(tmp_path):
         np.testing.assert_allclose(actual, expected, rtol=1e-3, atol=1e-3)
 
     external_target = tmp_path / "fp16_external.onnx"
-    convert_model_to_float16_for_coreml(source, external_target, use_external_data=True)
+    convert_model_to_float16(source, external_target, use_external_data=True)
     external_model = onnx.load(external_target, load_external_data=False)
     assert (tmp_path / "fp16_external.onnx.data").is_file()
     assert external_model.graph.initializer[0].external_data
     assert not external_model.graph.initializer[1].external_data
     sidecar = tmp_path / "fp16_external.onnx.data"
     sidecar_size = sidecar.stat().st_size
-    convert_model_to_float16_for_coreml(source, external_target, use_external_data=True)
+    convert_model_to_float16(source, external_target, use_external_data=True)
     external_model = onnx.load(external_target, load_external_data=False)
     assert sidecar.stat().st_size == sidecar_size
     assert external_model.graph.initializer[0].external_data[1].value == "0"

@@ -34,8 +34,15 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--precision",
         type=str,
+        choices=["mixed", "fp16"],
         default=DEFAULT_PRECISION,
-        help="Target quantization precision (default: mixed)",
+        help=(
+            "Target precision. 'mixed' runs the fused CPU-oriented recipe on "
+            "outputs/onnx. 'fp16' converts every model with a fusion-free "
+            "float16 pass that keeps each graph in a single partition on "
+            "CoreML and GPU providers; it reads and writes "
+            "outputs/onnx_graph_opt. (default: mixed)"
+        ),
     )
     parser.add_argument(
         "--parts",
@@ -48,27 +55,16 @@ def parse_args() -> argparse.Namespace:
         ),
     )
     parser.add_argument(
-        "--coreml",
-        action="store_true",
-        default=False,
-        help=(
-            "Convert the image encoder and decoder with a fusion-free float16 "
-            "pass that keeps each graph in a single CoreML partition. Changes "
-            "the default directories to the CoreML export. The text encoder "
-            "keeps the standard recipe because it runs on CPU."
-        ),
-    )
-    parser.add_argument(
         "--models-dir",
         type=Path,
         default=None,
-        help="Directory with the source ONNX models (default: outputs/onnx, or outputs/onnx_graph_opt with --coreml)",
+        help="Directory with the source ONNX models (default: outputs/onnx, or outputs/onnx_graph_opt with --precision fp16)",
     )
     parser.add_argument(
         "--output-dir",
         type=Path,
         default=None,
-        help="Directory for the mixed precision models (default: outputs/onnx_mixed, or the models directory with --coreml)",
+        help="Directory for the converted models (default: outputs/onnx_mixed, or the models directory with --precision fp16)",
     )
     parser.add_argument(
         "--use-external-data",
@@ -79,20 +75,19 @@ def parse_args() -> argparse.Namespace:
     return parser.parse_args()
 
 
-def convert_model_to_float16_for_coreml(
+def convert_model_to_float16(
     model_path: Path,
     save_path: Path,
     use_external_data: bool = False,
 ) -> None:
-    """Convert to float16 without fusion so CoreML keeps the graph in one piece.
+    """Convert to float16 without fusion so the graph stays in one piece.
 
-    The generic mixed recipe fuses contrib ops and leaves float32 islands, which
-    fragments CoreML execution into many partitions and slows inference. This
-    conversion keeps the topology intact: float16 everywhere, with casts only at
-    the float32 graph inputs and outputs. Weights stay inline for the CoreML
-    execution provider.
+    The mixed recipe fuses contrib ops and leaves float32 islands, which
+    fragments CoreML execution into many partitions and is slower than fp32
+    there. This conversion keeps the topology intact: float16 everywhere, with
+    casts only at the float32 graph inputs and outputs.
     """
-    print(f"Converting {model_path} to float16 for CoreML")
+    print(f"Converting {model_path} to float16")
     model = onnx.load(str(model_path))
     detached = detach_initializer_outputs(model)
     if detached:
@@ -204,28 +199,29 @@ def convert_models_and_save(
     precision: str,
     parts: list[str],
     use_external_data: bool = False,
-    coreml: bool = False,
 ) -> None:
-    if precision != "mixed":
+    if precision not in ("mixed", "fp16"):
         raise ValueError(f"Unsupported precision: {precision}")
 
     selected_parts = set(parts)
     if "all" in selected_parts:
         selected_parts = {"image_encoder", "text_encoder", "decoder"}
 
+    if precision == "fp16":
+        for part in sorted(selected_parts):
+            convert_model_to_float16(
+                model_paths[part],
+                outputs_dir / f"sam3_{part}_fp16.onnx",
+                use_external_data=use_external_data,
+            )
+        return
+
     if "image_encoder" in selected_parts:
-        if coreml:
-            convert_model_to_float16_for_coreml(
-                model_paths["image_encoder"],
-                outputs_dir / "sam3_image_encoder_mixed.onnx",
-                use_external_data=use_external_data,
-            )
-        else:
-            convert_image_encoder_to_mixed_precision(
-                model_paths["image_encoder"],
-                outputs_dir,
-                use_external_data=use_external_data,
-            )
+        convert_image_encoder_to_mixed_precision(
+            model_paths["image_encoder"],
+            outputs_dir,
+            use_external_data=use_external_data,
+        )
 
     if "text_encoder" in selected_parts:
         convert_text_encoder_to_mixed_precision(
@@ -235,34 +231,27 @@ def convert_models_and_save(
         )
 
     if "decoder" in selected_parts:
-        if coreml:
-            convert_model_to_float16_for_coreml(
-                model_paths["decoder"],
-                outputs_dir / "sam3_decoder_mixed.onnx",
-                use_external_data=use_external_data,
-            )
-        else:
-            convert_decoder_noop_to_mixed(
-                model_paths["decoder"],
-                outputs_dir,
-                use_external_data=use_external_data,
-            )
+        convert_decoder_noop_to_mixed(
+            model_paths["decoder"],
+            outputs_dir,
+            use_external_data=use_external_data,
+        )
+
 
 def main() -> None:
     args = parse_args()
 
     project_root = Path(__file__).resolve().parents[1]
     base_outputs_dir = project_root / "outputs"
-    default_models_dir = base_outputs_dir / ("onnx_graph_opt" if args.coreml else "onnx")
-    models_dir = args.models_dir or default_models_dir
-    outputs_dir = args.output_dir or (models_dir if args.coreml else base_outputs_dir / "onnx_mixed")
+    fp16 = args.precision == "fp16"
+    models_dir = args.models_dir or base_outputs_dir / ("onnx_graph_opt" if fp16 else "onnx")
+    outputs_dir = args.output_dir or (models_dir if fp16 else base_outputs_dir / "onnx_mixed")
     outputs_dir.mkdir(parents=True, exist_ok=True)
     model_paths = get_model_paths(models_dir)
     print(f"Validated {len(model_paths)} ONNX models from {models_dir}")
     print(f"Requested precision: {args.precision}")
     print(f"Requested parts: {args.parts}")
     print(f"Use external data: {args.use_external_data}")
-    print(f"CoreML conversion: {args.coreml}")
 
     convert_models_and_save(
         model_paths,
@@ -270,7 +259,6 @@ def main() -> None:
         args.precision,
         args.parts,
         use_external_data=args.use_external_data,
-        coreml=args.coreml,
     )
 
 

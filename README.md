@@ -60,21 +60,25 @@ Generate mixed precision models using:
 python exportsam3/optimization.py
 ```
 
-For the CoreML export, use the CoreML-specific conversion instead:
+This runs the fused, CPU-oriented recipe on the dynamic-batch export in
+`outputs/onnx`, writing `_mixed` models to `outputs/onnx_mixed`.
+
+For the graph-optimized export, use `--precision fp16` instead:
 
 ```bash
-python exportsam3/optimization.py --coreml
+python exportsam3/optimization.py --precision fp16
 ```
 
 This reads and writes `outputs/onnx_graph_opt` by default (override with
-`--models-dir`/`--output-dir`). The image encoder and decoder are converted
-with a fusion-free float16 pass that keeps each graph in a single CoreML
-partition; the generic recipe fragments CoreML execution and is slower than
-fp32 there. The text encoder keeps the standard recipe because it runs on CPU.
+`--models-dir`/`--output-dir`), converting all three models with a fusion-free
+float16 pass into `_fp16` files. Unlike the mixed recipe, this keeps each graph
+in a single partition, which CoreML and GPU providers execute without
+fragmentation; the mixed recipe is slower than fp32 on CoreML. The fp16 image
+encoder and decoder are the fastest models on both CoreML and CUDA.
 
 Notes: 
 
-* with the standard recipe there is no optimization pass being run on the decoder.  It's already fairly small and inference is fast.
+* with the mixed recipe there is no optimization pass being run on the decoder.  It's already fairly small and inference is fast.
 
 * All of the optimizations run on CPU and can take a while, so be patient.
 
@@ -86,11 +90,11 @@ After exporting the models, run:
 python tests/benchmark.py
 ```
 
-The benchmark tests the standard and mixed-precision exports when each complete
-set is present. It tests each available ONNX Runtime execution provider separately
+The benchmark tests the standard, mixed, and fp16 exports when each complete
+set is present (`--standard-dir`, `--mixed-dir`, and `--fp16-dir` change the
+locations). It tests each available ONNX Runtime execution provider separately
 with CPU fallback; Azure is excluded by default because it is a remote inference
-provider. Use `--provider CoreMLExecutionProvider` (repeatable) to select providers,
-and `--standard-dir` or `--mixed-dir` to change model locations.
+provider. Use `--provider CoreMLExecutionProvider` (repeatable) to select providers.
 
 It uses the `text_1` prompt for each of the three test images. For each provider
 and model variant, it loads fresh sessions for each image and averages the first

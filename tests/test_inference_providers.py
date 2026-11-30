@@ -45,6 +45,9 @@ class Session:
     def disable_fallback(self):
         self.fallback_disabled = True
 
+    def get_inputs(self):
+        return []
+
 
 @pytest.fixture
 def fake_runtime(monkeypatch):
@@ -111,3 +114,56 @@ def test_load_timeout_is_enforced(monkeypatch, fake_runtime):
     monkeypatch.setattr(inference.ort, "get_available_providers", lambda: [CPU])
     with pytest.raises(inference.ModelLoadTimeoutError, match="exceeds the 0 s budget"):
         inference.Sam3ONNXInference("vision", "text", "decoder", "bpe", device="cpu", load_timeout_s=0)
+
+
+class BoxesInput:
+    name = "input_boxes"
+
+    def __init__(self, slots):
+        self.shape = [1, slots, 4]
+
+
+@pytest.mark.parametrize("slots", [1, 20])
+def test_box_prompts_are_padded_to_decoder_slots(monkeypatch, fake_runtime, slots):
+    import numpy as np
+
+    class SlottedSession(Session):
+        def get_inputs(self):
+            return [BoxesInput(slots)] if self.path == "decoder" else []
+
+    monkeypatch.setattr(inference.ort, "InferenceSession", SlottedSession)
+    monkeypatch.setattr(inference.ort, "get_available_providers", lambda: [CPU])
+    engine = build("cpu")
+    assert engine.num_box_slots == slots
+    boxes, labels = engine.pad_box_prompts(
+        np.zeros((1, 1, 4), dtype=np.float32), np.full((1, 1), -10, dtype=np.int64)
+    )
+    assert boxes.shape == (1, slots, 4)
+    assert labels.shape == (1, slots)
+    assert (labels == -10).all()
+    if slots > 1:
+        with pytest.raises(ValueError, match=f"supports at most {slots}"):
+            engine.pad_box_prompts(
+                np.zeros((1, slots + 1, 4), dtype=np.float32),
+                np.ones((1, slots + 1), dtype=np.int64),
+            )
+
+
+def test_dynamic_decoder_passes_boxes_through(monkeypatch, fake_runtime):
+    import numpy as np
+
+    class DynamicSession(Session):
+        def get_inputs(self):
+            class DynamicBoxes:
+                name = "input_boxes"
+                shape = [1, "num_boxes", 4]
+            return [DynamicBoxes()] if self.path == "decoder" else []
+
+    monkeypatch.setattr(inference.ort, "InferenceSession", DynamicSession)
+    monkeypatch.setattr(inference.ort, "get_available_providers", lambda: [CPU])
+    engine = build("cpu")
+    assert engine.num_box_slots is None
+    boxes = np.zeros((1, 3, 4), dtype=np.float32)
+    labels = np.ones((1, 3), dtype=np.int64)
+    same_boxes, same_labels = engine.pad_box_prompts(boxes, labels)
+    assert same_boxes is boxes and same_labels is labels

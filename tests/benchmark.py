@@ -177,11 +177,14 @@ class BenchmarkInference(Sam3ONNXInference):
         times["text_encoder"] = (perf_counter() - component_start) * 1000
 
         decoder_inputs = dict(zip(("fpn_feat_0", "fpn_feat_1", "fpn_feat_2", "fpn_pos_2"), vision))
+        placeholder_boxes, placeholder_labels = self.pad_box_prompts(
+            np.zeros((1, 1, 4), dtype=np.float32), np.full((1, 1), -10, dtype=np.int64)
+        )
         decoder_inputs.update(
             text_features=text_features,
             text_mask=text_mask,
-            input_boxes=np.zeros((1, 1, 4), dtype=np.float32),
-            input_boxes_labels=np.full((1, 1), -10, dtype=np.int64),
+            input_boxes=placeholder_boxes,
+            input_boxes_labels=placeholder_labels,
         )
         component_start = perf_counter()
         self.sessions["decoder"].run(None, decoder_inputs)

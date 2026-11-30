@@ -197,6 +197,15 @@ class Sam3ONNXInference:
         self.text_encoder = self.sessions["text_encoder"]
         self.decoder = self.sessions["decoder"]
 
+        boxes_input = next(
+            (item for item in self.decoder.get_inputs() if item.name == "input_boxes"), None
+        )
+        self.num_box_slots = (
+            boxes_input.shape[1]
+            if boxes_input is not None and isinstance(boxes_input.shape[1], int)
+            else None
+        )
+
         self.tokenizer = Tokenizer(bpe_path=bpe_path, context_length=32)
 
     def _preload_ort_dlls(self):
@@ -232,6 +241,31 @@ class Sam3ONNXInference:
             None, {"input_ids": input_ids, "attention_mask": attention_mask}
         )
         return outputs[0], outputs[1]
+
+    def pad_box_prompts(
+        self, input_boxes: np.ndarray, input_boxes_labels: np.ndarray
+    ) -> tuple[np.ndarray, np.ndarray]:
+        """Pad box prompts to the decoder's fixed slot count.
+
+        Unused slots carry the -10 "no box" label, which the decoder masks out
+        internally, so padding does not change results.
+        """
+        slots = self.num_box_slots
+        count = input_boxes.shape[1]
+        if slots is None or count == slots:
+            return input_boxes, input_boxes_labels
+        if count > slots:
+            raise ValueError(
+                f"Got {count} box prompts, but this decoder supports at most {slots}"
+            )
+        pad = slots - count
+        input_boxes = np.concatenate(
+            [input_boxes, np.zeros((1, pad, 4), dtype=input_boxes.dtype)], axis=1
+        )
+        input_boxes_labels = np.concatenate(
+            [input_boxes_labels, np.full((1, pad), -10, dtype=input_boxes_labels.dtype)], axis=1
+        )
+        return input_boxes, input_boxes_labels
 
     def decode(
         self,
@@ -303,6 +337,7 @@ class Sam3ONNXInference:
         else:
             input_boxes = np.zeros((1, 1, 4), dtype=np.float32)
             input_boxes_labels = np.full((1, 1), -10, dtype=np.int64)
+        input_boxes, input_boxes_labels = self.pad_box_prompts(input_boxes, input_boxes_labels)
 
         outputs = self.decode(
             vision_features,

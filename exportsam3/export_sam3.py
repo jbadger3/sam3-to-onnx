@@ -22,6 +22,13 @@ except ImportError:
     from graph_transforms import WindowLayer5D, convert_model_to_float16, prepare_optimized_model
 
 
+# Box-prompt slots baked into the graph-optimized decoder. Unused slots are
+# padded with the -10 "no box" label, which the decoder masks out internally;
+# extra slots cost microseconds, so this is an API cap rather than a
+# performance trade-off.
+NUM_BOX_SLOTS = 20
+
+
 def compute_sine_position_encoding(
     shape: tuple,
     device: torch.device,
@@ -594,7 +601,7 @@ def export_decoder(
     )
     if graph_transform_opts:
         apply_graph_transforms(
-            model_path, {"batch": 1, "num_boxes": 1}, expected_rotary_negations=0
+            model_path, {"batch": 1, "num_boxes": NUM_BOX_SLOTS}, expected_rotary_negations=0
         )
     apply_precision(model_path, precision)
     print(f"Decoder export complete.  Model saved to {model_path}")
@@ -621,8 +628,8 @@ def main():
         default=True,
         help="Apply the graph transforms from graph_transforms.py: rank-5 window "
              "attention, transposed Gemm weights, and rotary Neg rewrites, with "
-             "batch (and decoder num_boxes) fixed to 1. Dramatically faster on "
-             "CoreML and NVIDIA GPUs. Disable for dynamic-batch models.",
+             "batch fixed to 1 and decoder box slots fixed to 20. Dramatically "
+             "faster on CoreML and NVIDIA GPUs. Disable for dynamic-batch models.",
     )
     parser.add_argument(
         "--precision", type=str, choices=["fp32", "fp16"], default="fp16",

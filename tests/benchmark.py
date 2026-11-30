@@ -1,8 +1,43 @@
 """Benchmark SAM3 ONNX inference using the shared inference engine.
 
-Each selected device is benchmarked with the same per-component execution
-providers that Sam3ONNXInference uses in production, so results reflect real
-inference behavior. Results are appended to a hardware-identified CSV.
+The benchmark tests the fp32 and fp16 exports when each complete set is
+present (--fp32-dir and --fp16-dir change the locations). It builds its
+sessions through Sam3ONNXInference, so each device runs each component on
+exactly the execution providers used in production: everything on the GPU for
+cuda, the image encoder and decoder on CoreML MLProgram (CPU and GPU compute)
+with the text encoder on CPU for coreml, and everything on CPU for cpu. By
+default only the best available device is benchmarked, so the image encoder
+never runs on CPU unless --device cpu is requested explicitly (--device may be
+repeated). Add --sweep-placements to also benchmark alternate component
+placements - the text encoder and decoder are each flipped between CPU and the
+device accelerator, one at a time - to check whether the default placement is
+the best one on your hardware.
+
+Methodology: the benchmark uses the text_1 prompt for each of the three test
+images. For each device and model variant, it loads fresh sessions for each
+image and averages the first inference times. It then uses the last sessions
+for one warmup pass and three measured passes over the images; --warmups and
+--repetitions change these counts. Loading times are averaged separately. The
+round-trip timing includes preprocessing and tokenization, but excludes image
+file loading, session creation, and postprocessing. Component times cover ONNX
+Runtime calls only. A separate profiled inference reports the number of
+distinct executed runtime nodes assigned to each provider per component; fused
+nodes count as one, so these counts are not counts of the original ONNX
+operators or a complete static graph inventory, and profiling is excluded from
+timed runs. Session creation does not clear OS or provider caches; cold
+timings are first calls on fresh sessions, not necessarily a cold machine.
+Incomplete model sets are skipped with a message.
+
+Output: the CSV records the model variant (the models directory name, e.g.
+onnx_graph_opt_fp16), device, placement, per-component session providers and
+executed-node counts, hardware details (CPU model such as "Apple M2 Pro", core
+count, memory, and NVIDIA GPU name when nvidia-smi is available), timings, and
+failures. Results are written under tests/benchmarks/ as
+sam3_benchmark_[platform]_[cpu]_[gpu]_[timestamp].csv, with the GPU segment
+omitted when it repeats the CPU (integrated graphics). If loading all three
+components takes longer than 20 seconds (--load-timeout), the test is aborted
+and recorded as a failed row with blank timings; the budget is checked after
+each component load, so it cannot interrupt a single load already in progress.
 """
 
 import argparse

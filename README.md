@@ -69,65 +69,18 @@ After exporting the models, run:
 python tests/benchmark.py
 ```
 
-The benchmark tests the fp32 and fp16 exports when each complete set is
-present (`--fp32-dir` and `--fp16-dir` change the locations). It builds its
-sessions through `Sam3ONNXInference`, so each device runs each component on
-exactly the execution providers used in production: everything on the GPU for
-`cuda`, the image encoder and decoder on CoreML MLProgram (CPU and GPU
-compute) with the text encoder on CPU for `coreml`, and everything on CPU for
-`cpu`. By default only the best available device is benchmarked, so the image
-encoder never runs on CPU unless `--device cpu` is requested explicitly
-(`--device` may be repeated). Add `--sweep-placements` to also benchmark
-alternate component placements — the text encoder and decoder are each flipped
-between CPU and the device accelerator, one at a time — to check whether the
-default placement is the best one on your hardware.
+See the docstring in `tests/benchmark.py` for methodology and CSV details; use
+`--sweep-placements` to check alternate component placements on your hardware.
+Results so far (text prompt, per image, warmed up; best settings in bold):
 
-### Results
+| Platform | Model | Execution placement | Inference time |
+|---|---|---|---|
+| **Apple M2 Pro** | **onnx_graph_opt_fp16** | **image encoder: CoreML**<br>**text encoder: CPU**<br>**decoder: CoreML** | **1.66 s** |
+| Apple M2 Pro | onnx_graph_opt_fp16 | image encoder: CoreML<br>text encoder: CoreML<br>decoder: CoreML | 1.68 s |
+| Apple M2 Pro | onnx_graph_opt_fp16 | image encoder: CoreML<br>text encoder: CPU<br>decoder: CPU | 2.95 s |
 
-The fastest configuration is the default export (`--all`: graph transforms +
-fp16) with the default component placement. Warm per-image times for a text
-prompt, Apple M2 Pro (32 GB):
-
-| Component | Placement | Warm time |
-|---|---|---|
-| image_encoder | CoreML (GPU) | 1.29 s |
-| text_encoder | CPU | 64 ms |
-| decoder | CoreML (GPU) | 296 ms |
-| **round trip** | | **1.66 s** |
-
-`--sweep-placements` confirms the placement: moving the text encoder to CoreML
-is a wash (1.68 s round trip, +3.4 s session load) and moving the decoder to
-CPU is much slower (2.95 s). For comparison, the original un-transformed fp32
-export ran ~12.4 s per image on CPU, and the CoreML provider could not load it
-at all. On CUDA every component belongs on the GPU (RTX 3090: ~157 ms image
-encoder; a text encoder benchmarked on an older CPU cost ~154 ms of a ~389 ms
-round trip, which the all-GPU default avoids).
-
-It uses the `text_1` prompt for each of the three test images. For each device
-and model variant, it loads fresh sessions for each image and averages the first
-inference times. It then uses the last sessions for one warmup pass and three
-measured passes over the images; `--warmups` and `--repetitions` change these
-counts. Loading times are averaged separately. The round-trip timing includes
-preprocessing and tokenization, but excludes image file loading, session creation,
-and postprocessing. Component times cover ONNX Runtime calls only.
-
-A separate profiled inference reports the number of distinct executed runtime
-nodes assigned to each provider per component. Fused nodes count as one, so
-these counts are not counts of the original ONNX operators or a complete static
-graph inventory. Profiling is excluded from timed runs. The CSV records the
-model variant (the models directory name, e.g. `onnx_graph_opt_fp16`), device,
-per-component session providers and executed-node counts, hardware details (CPU
-model such as "Apple M2 Pro", core count, memory, and NVIDIA GPU name when
-`nvidia-smi` is available), timings, and failures. Results are written under
-`tests/benchmarks/`
-as `sam3_benchmark_[platform]_[cpu]_[gpu]_[timestamp].csv`, with the GPU segment
-omitted when it repeats the CPU (integrated graphics). If loading all three
-components takes longer than 20 seconds (`--load-timeout`), the test is aborted
-and recorded as a `failed` row with blank timings; the budget is checked after
-each component load, so it cannot interrupt a single load already in progress.
-Session creation does not
-clear OS or provider caches; cold timings are first calls on fresh sessions, not
-necessarily a cold machine. Incomplete model sets are skipped with a message.
+For reference, the original un-transformed fp32 export ran ~12.4 s per image
+on CPU, and CoreML could not load it at all.
 
 ### Devices
 

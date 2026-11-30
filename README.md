@@ -28,19 +28,25 @@ python exportsam3/export_sam3.py --all
 ```
 
 This will export all 3 model components that you need to run inference (image
-encoder, text encoder, decoder), saving them in `outputs/onnx_graph_opt`. By
-default the export applies the graph transforms from
-`exportsam3/graph_transforms.py`: rank-5 window partitioning in the image
-encoder, constant-weight Gemm fusion with transposed weights, and a rotary
-operation rewrite. These dramatically speed up inference on both CoreML and
-NVIDIA GPUs, fix the batch size (and decoder `num_boxes`) to one, and keep
-weights inline, including when `--use-external-data` is set. Each transform is
-documented in `graph_transforms.py`.
+encoder, text encoder, decoder), saving them in `outputs/onnx_graph_opt_fp16`
+as `sam3_<component>_fp16.onnx`. By default the export applies the graph
+transforms from `exportsam3/graph_transforms.py` — rank-5 window partitioning
+in the image encoder, constant-weight Gemm fusion with transposed weights, and
+a rotary operation rewrite — then converts the models to fp16 with a
+fusion-free pass that keeps each graph in a single partition. This combination
+is dramatically faster on both CoreML and NVIDIA GPUs, halves every model
+size, fixes the batch size (and decoder `num_boxes`) to one, and keeps weights
+inline, including when `--use-external-data` is set. Model inputs and outputs
+stay float32, and each transform is documented in `graph_transforms.py`.
 
-For dynamic batch sizes, export un-transformed models to `outputs/onnx`:
+Output directories follow `onnx[_graph_opt]_<precision>` and model names carry
+the precision suffix. Use `--precision fp32` to skip the float16 conversion,
+and `--no-graph-transform-opts` for dynamic-batch models without the graph
+transforms:
 
 ```bash
-python exportsam3/export_sam3.py --all --no-use-graph-transform-optimizations
+python exportsam3/export_sam3.py --all --precision fp32   # outputs/onnx_graph_opt_fp32
+python exportsam3/export_sam3.py --all --no-graph-transform-opts  # outputs/onnx_fp16, dynamic batch
 ```
 
 For additional export options run:
@@ -49,38 +55,8 @@ For additional export options run:
 python exportsam3/export_sam3.py --help
 ```
 
-### Optimization
-
-You can cut the model sizes of the image encoder and text encoder in half by converting
-supported ops and their associated weights to fp16 precision.
-
-Generate mixed precision models using:
-
-```bash
-python exportsam3/optimization.py
-```
-
-This runs the fused, CPU-oriented recipe on the dynamic-batch export in
-`outputs/onnx`, writing `_mixed` models to `outputs/onnx_mixed`.
-
-For the graph-optimized export, use `--precision fp16` instead:
-
-```bash
-python exportsam3/optimization.py --precision fp16
-```
-
-This reads and writes `outputs/onnx_graph_opt` by default (override with
-`--models-dir`/`--output-dir`), converting all three models with a fusion-free
-float16 pass into `_fp16` files. Unlike the mixed recipe, this keeps each graph
-in a single partition, which CoreML and GPU providers execute without
-fragmentation; the mixed recipe is slower than fp32 on CoreML. The fp16 image
-encoder and decoder are the fastest models on both CoreML and CUDA.
-
-Notes: 
-
-* with the mixed recipe there is no optimization pass being run on the decoder.  It's already fairly small and inference is fast.
-
-* All of the optimizations run on CPU and can take a while, so be patient.
+Note: the export device defaults to `cuda`; pass `--device cpu` on machines
+without an NVIDIA GPU. The conversions can take a while, so be patient.
 
 ## Benchmarking
 
@@ -90,9 +66,9 @@ After exporting the models, run:
 python tests/benchmark.py
 ```
 
-The benchmark tests the standard, mixed, and fp16 exports when each complete
-set is present (`--standard-dir`, `--mixed-dir`, and `--fp16-dir` change the
-locations). It tests each available ONNX Runtime execution provider separately
+The benchmark tests the fp32 and fp16 exports when each complete set is
+present (`--fp32-dir` and `--fp16-dir` change the locations). It tests each
+available ONNX Runtime execution provider separately
 with CPU fallback; Azure is excluded by default because it is a remote inference
 provider. Use `--provider CoreMLExecutionProvider` (repeatable) to select providers.
 
@@ -123,7 +99,7 @@ necessarily a cold machine. Incomplete model sets are skipped with a message.
 ### CoreML
 
 To use CoreML, pass `device="coreml"` and the model paths from
-`outputs/onnx_graph_opt` to `Sam3ONNXInference`. The image encoder and decoder
+`outputs/onnx_graph_opt_fp16` to `Sam3ONNXInference`. The image encoder and decoder
 use CoreML MLProgram with CPU and GPU compute; the text encoder uses CPU,
 which matches CoreML's speed for it without the compile cost. CoreML must be
 available in ONNX Runtime. The standard `device="cuda"` path is unchanged.
@@ -131,7 +107,7 @@ available in ONNX Runtime. The standard `device="cuda"` path is unchanged.
 To benchmark with CoreML:
 
 ```bash
-python tests/benchmark.py --standard-dir outputs/onnx_graph_opt \
+python tests/benchmark.py --fp16-dir outputs/onnx_graph_opt_fp16 \
   --provider CoreMLExecutionProvider --coreml-model-format MLProgram \
   --coreml-compute-units CPUAndGPU --fixed-shapes
 ```
@@ -155,7 +131,7 @@ from exportsam3.onnx_inference import Sam3ONNXInference
 from exportsam3.utils import annotate_image, model_outputs_to_annotations
 
 project_root = Path('.')
-models_dir = project_root / 'outputs' / 'onnx'
+models_dir = project_root / 'outputs' / 'onnx_graph_opt_fp16'
 bpe_path = project_root / 'exportsam3' / 'assets' / 'bpe_simple_vocab_16e6.txt.gz'
 image_path = project_root / 'tests' / 'data' / 'images' / 'plants.jpg'
 output_path = project_root / 'plants_annotated.jpg'
@@ -165,9 +141,9 @@ providers = ort.get_available_providers()
 device = 'cuda' if 'CUDAExecutionProvider' in providers else 'cpu'
 
 engine = Sam3ONNXInference(
-	vision_encoder_path=str(models_dir / 'sam3_image_encoder.onnx'),
-	text_encoder_path=str(models_dir / 'sam3_text_encoder.onnx'),
-	decoder_path=str(models_dir / 'sam3_decoder.onnx'),
+	vision_encoder_path=str(models_dir / 'sam3_image_encoder_fp16.onnx'),
+	text_encoder_path=str(models_dir / 'sam3_text_encoder_fp16.onnx'),
+	decoder_path=str(models_dir / 'sam3_decoder_fp16.onnx'),
 	bpe_path=str(bpe_path),
 	device=device,
 )

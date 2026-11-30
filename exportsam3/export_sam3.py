@@ -17,9 +17,9 @@ from transformers.models.sam3.modeling_sam3 import Sam3Model, Sam3ViTRotaryEmbed
 from copy import copy
 
 try:
-    from .graph_transforms import WindowLayer5D, prepare_optimized_model
+    from .graph_transforms import WindowLayer5D, convert_model_to_float16, prepare_optimized_model
 except ImportError:
-    from graph_transforms import WindowLayer5D, prepare_optimized_model
+    from graph_transforms import WindowLayer5D, convert_model_to_float16, prepare_optimized_model
 
 
 def compute_sine_position_encoding(
@@ -70,7 +70,7 @@ class VisionEncoderWrapper(nn.Module):
         device: str = "cpu",
         image_height: int = 504,
         image_width: int = 896,
-        use_graph_transform_optimizations: bool = True,
+        graph_transform_opts: bool = True,
     ):
         super().__init__()
 
@@ -105,7 +105,7 @@ class VisionEncoderWrapper(nn.Module):
                     scale=rotary_scale,
                 ).to(device)
 
-        if use_graph_transform_optimizations:
+        if graph_transform_opts:
             self.layers = nn.ModuleList(
                 WindowLayer5D(layer) if layer.window_size else layer
                 for layer in self.layers
@@ -424,6 +424,16 @@ def apply_graph_transforms(model_path: Path, dimension_overrides: dict, expected
     print(f"Applied graph transforms: {count} Gemm nodes, dimensions {dimension_overrides}.")
 
 
+def apply_precision(model_path: Path, precision: str):
+    """Convert a model to the requested precision, replacing it in place."""
+    if precision == "fp32":
+        return
+    converted_path = model_path.with_suffix(".converted.onnx")
+    converted_path.unlink(missing_ok=True)
+    convert_model_to_float16(model_path, converted_path)
+    converted_path.replace(model_path)
+
+
 def export_vision_encoder(
     model: Sam3Model,
     output_dir: Path,
@@ -431,18 +441,19 @@ def export_vision_encoder(
     image_height: int = 1008,
     image_width: int = 1008,
     use_external_data: bool = False,
-    use_graph_transform_optimizations: bool = True,
+    graph_transform_opts: bool = True,
+    precision: str = "fp16",
 ):
     wrapper = (
         VisionEncoderWrapper(
             model, device=device, image_height=image_height, image_width=image_width,
-            use_graph_transform_optimizations=use_graph_transform_optimizations,
+            graph_transform_opts=graph_transform_opts,
         )
         .to(device)
         .eval()
     )
     print(f"Exporting vision encoder...")
-    model_name = "sam3_image_encoder.onnx"
+    model_name = f"sam3_image_encoder_{precision}.onnx"
     model_path = output_dir / model_name
     torch.onnx.export(
         wrapper,
@@ -461,12 +472,13 @@ def export_vision_encoder(
             "fpn_pos_2": {0: "batch"},
         },
     )
-    if use_graph_transform_optimizations:
+    if graph_transform_opts:
         apply_graph_transforms(
             model_path, {"batch": 1}, expected_rotary_negations=2 * len(wrapper.layers)
         )
-    print(f"Vision encoder export complete.  Model saved to {output_dir / 'sam3_image_encoder.onnx'}")
-    if use_external_data and not use_graph_transform_optimizations:
+    apply_precision(model_path, precision)
+    print(f"Vision encoder export complete.  Model saved to {model_path}")
+    if use_external_data and not graph_transform_opts:
         print("Creating external data for vision encoder...")
         import onnx
         onnx_model = onnx.load_model(str(model_path))
@@ -479,10 +491,11 @@ def export_text_encoder(
         output_dir: Path, 
         device: str = "cuda",
         use_external_data: bool = False,
-        use_graph_transform_optimizations: bool = True,
+        graph_transform_opts: bool = True,
+        precision: str = "fp16",
 ):
     wrapper = TextEncoderWrapper(model).to(device).eval()
-    model_name = "sam3_text_encoder.onnx"
+    model_name = f"sam3_text_encoder_{precision}.onnx"
     model_path = output_dir / model_name
     print(f"Exporting text encoder...")
     torch.onnx.export(
@@ -504,10 +517,11 @@ def export_text_encoder(
             "text_mask": {0: "batch"},
         },
     )
-    if use_graph_transform_optimizations:
+    if graph_transform_opts:
         apply_graph_transforms(model_path, {"batch": 1}, expected_rotary_negations=0)
-    print(f"Text encoder export complete.  Model saved to {output_dir / 'sam3_text_encoder.onnx'}")
-    if use_external_data and not use_graph_transform_optimizations:
+    apply_precision(model_path, precision)
+    print(f"Text encoder export complete.  Model saved to {model_path}")
+    if use_external_data and not graph_transform_opts:
         print("Creating external data for text encoder...")
         import onnx
         onnx_model = onnx.load_model(str(model_path))
@@ -522,7 +536,8 @@ def export_decoder(
     image_height: int = 1008,
     image_width: int = 1008,
     use_external_data: bool = False,
-    use_graph_transform_optimizations: bool = True,
+    graph_transform_opts: bool = True,
+    precision: str = "fp16",
 ):
     wrapper = DecoderWithGeometryWrapper(model).to(device).eval()
 
@@ -533,7 +548,7 @@ def export_decoder(
     fpn0_h, fpn0_w = patch_h * 4, patch_w * 4
 
     print(f"Exporting decoder...")
-    model_name = "sam3_decoder.onnx"
+    model_name = f"sam3_decoder_{precision}.onnx"
     model_path = output_dir / model_name
     torch.onnx.export(
         wrapper,
@@ -577,12 +592,13 @@ def export_decoder(
             "presence_logits": {0: "batch"},
         },
     )
-    if use_graph_transform_optimizations:
+    if graph_transform_opts:
         apply_graph_transforms(
             model_path, {"batch": 1, "num_boxes": 1}, expected_rotary_negations=0
         )
-    print(f"Decoder export complete.  Model saved to {output_dir / 'sam3_decoder.onnx'}")
-    if use_external_data and not use_graph_transform_optimizations:
+    apply_precision(model_path, precision)
+    print(f"Decoder export complete.  Model saved to {model_path}")
+    if use_external_data and not graph_transform_opts:
         print("Creating external data for decoder...")
         import onnx
         onnx_model = onnx.load_model(str(model_path))
@@ -601,12 +617,17 @@ def main():
     parser.add_argument("--image-height", type=int, default=1008)
     parser.add_argument("--image-width", type=int, default=1008)
     parser.add_argument(
-        "--use-graph-transform-optimizations", action=argparse.BooleanOptionalAction,
+        "--graph-transform-opts", action=argparse.BooleanOptionalAction,
         default=True,
         help="Apply the graph transforms from graph_transforms.py: rank-5 window "
              "attention, transposed Gemm weights, and rotary Neg rewrites, with "
              "batch (and decoder num_boxes) fixed to 1. Dramatically faster on "
              "CoreML and NVIDIA GPUs. Disable for dynamic-batch models.",
+    )
+    parser.add_argument(
+        "--precision", type=str, choices=["fp32", "fp16"], default="fp16",
+        help="Model precision. fp16 halves model sizes and is the fastest on "
+             "CoreML and CUDA; inputs and outputs stay float32. (default: fp16)",
     )
     parser.add_argument("--output-dir", type=Path, default=None)
     args = parser.parse_args()
@@ -618,7 +639,8 @@ def main():
         raise ValueError("image_height and image_width must be multiples of 14")
 
     output_dir = args.output_dir or Path("outputs") / (
-        "onnx_graph_opt" if args.use_graph_transform_optimizations else "onnx"
+        f"onnx_graph_opt_{args.precision}" if args.graph_transform_opts
+        else f"onnx_{args.precision}"
     )
     output_dir.mkdir(parents=True, exist_ok=True)
 
@@ -636,15 +658,16 @@ def main():
                     image_height=args.image_height,
                     image_width=args.image_width,
                     use_external_data=args.use_external_data,
-                    use_graph_transform_optimizations=args.use_graph_transform_optimizations,
+                    graph_transform_opts=args.graph_transform_opts,
+                    precision=args.precision,
                 )
-            elif m == "text":
-                export_text_encoder(
+            elif m == "text":                export_text_encoder(
                     model, 
                     output_dir, 
                     args.device, 
                     use_external_data=args.use_external_data,
-                    use_graph_transform_optimizations=args.use_graph_transform_optimizations)
+                    graph_transform_opts=args.graph_transform_opts,
+                    precision=args.precision)
             elif m == "decoder":
                 export_decoder(
                     model,
@@ -653,7 +676,8 @@ def main():
                     image_height=args.image_height,
                     image_width=args.image_width,
                     use_external_data=args.use_external_data,
-                    use_graph_transform_optimizations=args.use_graph_transform_optimizations,
+                    graph_transform_opts=args.graph_transform_opts,
+                    precision=args.precision,
                 )
 
 

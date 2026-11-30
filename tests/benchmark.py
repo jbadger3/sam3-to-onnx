@@ -28,7 +28,7 @@ from exportsam3.text_tokenizer import SimpleTokenizer
 
 
 COMPONENTS = ("image_encoder", "text_encoder", "decoder")
-VARIANT_SUFFIXES = {"standard": "", "mixed": "_mixed", "fp16": "_fp16"}
+VARIANT_SUFFIXES = {"fp32": "_fp32", "fp16": "_fp16"}
 CPU = "CPUExecutionProvider"
 DEFAULT_LOAD_TIMEOUT_S = 20.0
 
@@ -104,10 +104,9 @@ def nonnegative_int(value):
 
 def parse_args():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--standard-dir", type=Path, default=ROOT / "outputs/onnx_graph_opt")
-    parser.add_argument("--standard-image-encoder", type=Path, help="Override the standard vision encoder path")
-    parser.add_argument("--mixed-dir", type=Path, default=ROOT / "outputs/onnx_mixed")
-    parser.add_argument("--fp16-dir", type=Path, default=ROOT / "outputs/onnx_graph_opt")
+    parser.add_argument("--fp32-dir", type=Path, default=ROOT / "outputs/onnx_graph_opt_fp32")
+    parser.add_argument("--fp32-image-encoder", type=Path, help="Override the fp32 vision encoder path")
+    parser.add_argument("--fp16-dir", type=Path, default=ROOT / "outputs/onnx_graph_opt_fp16")
     parser.add_argument("--data-dir", type=Path, default=ROOT / "tests/data")
     parser.add_argument("--output-dir", type=Path, default=ROOT / "tests/benchmarks")
     parser.add_argument("--bpe-path", type=Path, default=ROOT / "exportsam3/assets/bpe_simple_vocab_16e6.txt.gz")
@@ -326,12 +325,10 @@ def main():
     with output.open("x", newline="") as file:
         writer = csv.DictWriter(file, fieldnames=FIELDS)
         writer.writeheader()
-        for variant, directory in (
-            ("standard", args.standard_dir), ("mixed", args.mixed_dir), ("fp16", args.fp16_dir),
-        ):
+        for variant, directory in (("fp32", args.fp32_dir), ("fp16", args.fp16_dir)):
             paths = model_paths(directory, variant)
-            if variant == "standard" and args.standard_image_encoder is not None:
-                paths["image_encoder"] = args.standard_image_encoder
+            if variant == "fp32" and args.fp32_image_encoder is not None:
+                paths["image_encoder"] = args.fp32_image_encoder
             missing = [str(path) for path in paths.values() if not path.is_file()]
             if missing:
                 print(f"Skipping {variant}: missing models: {', '.join(missing)}", file=sys.stderr)

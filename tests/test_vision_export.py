@@ -85,16 +85,16 @@ def test_vision_onnx_export_rectangular(tmp_path):
     model = make_model()
     export_vision_encoder(
         model, tmp_path, device="cpu", image_height=16, image_width=24,
-        use_graph_transform_optimizations=False,
+        graph_transform_opts=False, precision="fp32",
     )
     wrapper = VisionEncoderWrapper(
-        model, image_height=16, image_width=24, use_graph_transform_optimizations=False
+        model, image_height=16, image_width=24, graph_transform_opts=False
     ).eval()
     images = torch.randn(2, 3, 16, 24)
     with torch.no_grad():
         expected = wrapper(images)
     session = ort.InferenceSession(
-        str(tmp_path / "sam3_image_encoder.onnx"), providers=["CPUExecutionProvider"]
+        str(tmp_path / "sam3_image_encoder_fp32.onnx"), providers=["CPUExecutionProvider"]
     )
     actual = session.run(None, {"images": images.numpy()})
     for onnx_output, torch_output in zip(actual, expected):
@@ -119,10 +119,10 @@ def test_coreml_window_layout_matches_transformers(batch, height, width):
 def test_optimized_vision_export_matches_original(tmp_path, height, width):
     model = make_model()
     original = VisionEncoderWrapper(
-        model, image_height=height, image_width=width, use_graph_transform_optimizations=False
+        model, image_height=height, image_width=width, graph_transform_opts=False
     ).eval()
     optimized = VisionEncoderWrapper(
-        model, image_height=height, image_width=width, use_graph_transform_optimizations=True
+        model, image_height=height, image_width=width, graph_transform_opts=True
     ).eval()
     images = torch.randn(2, 3, height, width)
     with torch.no_grad():
@@ -133,10 +133,10 @@ def test_optimized_vision_export_matches_original(tmp_path, height, width):
 
     export_vision_encoder(
         model, tmp_path, device="cpu", image_height=height, image_width=width,
-        use_graph_transform_optimizations=True, use_external_data=True,
+        graph_transform_opts=True, use_external_data=True, precision="fp32",
     )
-    assert not (tmp_path / "sam3_image_encoder.onnx.data").exists()
-    exported = onnx.load(tmp_path / "sam3_image_encoder.onnx")
+    assert not (tmp_path / "sam3_image_encoder_fp32.onnx.data").exists()
+    exported = onnx.load(tmp_path / "sam3_image_encoder_fp32.onnx")
     assert exported.graph.input[0].type.tensor_type.shape.dim[0].dim_value == 1
     gemms = [node for node in exported.graph.node if node.op_type == "Gemm"]
     assert gemms
@@ -148,7 +148,7 @@ def test_optimized_vision_export_matches_original(tmp_path, height, width):
     assert len(rotary_nodes) == 2 * len(model.vision_encoder.backbone.layers)
     assert all(node.op_type == "Mul" for node in rotary_nodes)
     session = ort.InferenceSession(
-        str(tmp_path / "sam3_image_encoder.onnx"), providers=["CPUExecutionProvider"]
+        str(tmp_path / "sam3_image_encoder_fp32.onnx"), providers=["CPUExecutionProvider"]
     )
     with torch.no_grad():
         expected = original(images[:1])
@@ -158,8 +158,14 @@ def test_optimized_vision_export_matches_original(tmp_path, height, width):
         session.run(None, {"images": images.numpy()})
 
 
-@pytest.mark.parametrize(("optimized", "expected_dir"), [(False, "onnx"), (True, "onnx_graph_opt")])
-def test_export_cli_selects_separate_output_directory(monkeypatch, tmp_path, optimized, expected_dir):
+@pytest.mark.parametrize(("arguments", "expected_dir", "optimized", "precision"), [
+    ([], "onnx_graph_opt_fp16", True, "fp16"),
+    (["--precision", "fp32"], "onnx_graph_opt_fp32", True, "fp32"),
+    (["--no-graph-transform-opts"], "onnx_fp16", False, "fp16"),
+    (["--no-graph-transform-opts", "--precision", "fp32"], "onnx_fp32", False, "fp32"),
+])
+def test_export_cli_selects_separate_output_directory(monkeypatch, tmp_path, arguments,
+                                                      expected_dir, optimized, precision):
     class Model:
         def to(self, device):
             return self
@@ -171,10 +177,30 @@ def test_export_cli_selects_separate_output_directory(monkeypatch, tmp_path, opt
     monkeypatch.chdir(tmp_path)
     monkeypatch.setattr(exporter.Sam3Model, "from_pretrained", lambda *args: Model())
     monkeypatch.setattr(exporter, "export_vision_encoder", lambda model, output, *args, **kwargs: calls.append((output, kwargs)))
-    args = ["export_sam3.py", "--module", "vision", "--device", "cpu"]
-    if not optimized:
-        args.append("--no-use-graph-transform-optimizations")
+    args = ["export_sam3.py", "--module", "vision", "--device", "cpu", *arguments]
     monkeypatch.setattr(sys, "argv", args)
     exporter.main()
     assert calls[0][0] == tmp_path.joinpath("outputs", expected_dir).relative_to(tmp_path)
-    assert calls[0][1]["use_graph_transform_optimizations"] is optimized
+    assert calls[0][1]["graph_transform_opts"] is optimized
+    assert calls[0][1]["precision"] == precision
+
+
+def test_fp16_export_produces_half_precision_model(tmp_path):
+    model = make_model()
+    export_vision_encoder(
+        model, tmp_path, device="cpu", image_height=16, image_width=16,
+        graph_transform_opts=True, precision="fp16",
+    )
+    path = tmp_path / "sam3_image_encoder_fp16.onnx"
+    exported = onnx.load(path)
+    assert any(tensor.data_type == onnx.TensorProto.FLOAT16 for tensor in exported.graph.initializer)
+    reference = VisionEncoderWrapper(
+        model, image_height=16, image_width=16, graph_transform_opts=False
+    ).eval()
+    images = torch.randn(1, 3, 16, 16)
+    with torch.no_grad():
+        expected = reference(images)
+    session = ort.InferenceSession(str(path), providers=["CPUExecutionProvider"])
+    for onnx_output, torch_output in zip(session.run(None, {"images": images.numpy()}), expected):
+        assert onnx_output.dtype == np.float32
+        np.testing.assert_allclose(onnx_output, torch_output.numpy(), rtol=2e-2, atol=2e-2)

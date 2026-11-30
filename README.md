@@ -32,6 +32,8 @@ encoder, text encoder, decoder), saving them in `outputs/onnx_graph_opt_fp16`
 as `sam3_<component>_fp16.onnx`. By default the export applies graph transforms
 that provide both CoreML compatibility and boost to inference speed.  See 
 `exportsam3/graph_transforms.py` for details.
+The graph-optimized decoder has 20 box-prompt slots; `predict()` pads unused
+slots automatically and raises a clear error past the cap.
 
 Output directories follow `onnx[_graph_opt]_<precision>` and model names carry
 the precision suffix. Use `--precision fp32` to skip the float16 conversion,
@@ -72,6 +74,12 @@ Results so far (text prompt, per image, warmed up; best settings in bold):
 
 For reference, the original un-transformed fp32 export ran ~12.4 s per image
 on CPU, and CoreML could not load it at all.
+
+Model load times (fresh sessions, default placement):
+
+| Platform | Model | image encoder | text encoder | decoder | Total |
+|---|---|---|---|---|---|
+| Apple M2 Pro | onnx_graph_opt_fp16 | 4.4 s | 0.8 s | 2.5 s | 7.6 s |
 
 ### Devices
 

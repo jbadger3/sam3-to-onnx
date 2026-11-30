@@ -104,7 +104,9 @@ A separate profiled inference reports the number of distinct executed runtime
 nodes assigned to each provider per component. Fused nodes count as one, so
 these counts are not counts of the original ONNX operators or a complete static
 graph inventory. Profiling is excluded from timed runs. The CSV records requested
-and session-reported providers, timings, node counts, and failures in a
+and session-reported providers, hardware details (CPU model such as "Apple M2
+Pro", core count, memory, and NVIDIA GPU name when `nvidia-smi` is available),
+timings, node counts, and failures in a
 timestamped file under `tests/outputs/benchmarks/`. Session creation does not
 clear OS or provider caches; cold timings are first calls on fresh sessions, not
 necessarily a cold machine. Incomplete model sets are skipped with a message.

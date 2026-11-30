@@ -273,3 +273,13 @@ def test_coreml_model_format_is_passed_to_sessions(monkeypatch, benchmark_data):
         ("CoreMLExecutionProvider", {"ModelFormat": "MLProgram", "MLComputeUnits": "CPUAndGPU"}),
         benchmark.CPU,
     ]]
+
+
+def test_hardware_info_reports_local_machine():
+    info = benchmark.hardware_info()
+    assert set(info) == {"cpu_model", "cpu_cores", "memory_gb", "gpu_name"}
+    assert info["cpu_model"]
+    assert int(info["cpu_cores"]) >= 1
+    if sys.platform == "darwin":
+        assert info["cpu_model"].startswith("Apple")
+        assert int(info["memory_gb"]) >= 1

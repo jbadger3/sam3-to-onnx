@@ -3,7 +3,9 @@
 import argparse
 import csv
 import json
+import os
 import platform
+import subprocess
 import sys
 import tempfile
 from collections import Counter
@@ -27,13 +29,56 @@ from exportsam3.text_tokenizer import SimpleTokenizer
 COMPONENTS = ("image_encoder", "text_encoder", "decoder")
 CPU = "CPUExecutionProvider"
 FIELDS = (
-    "timestamp_utc", "platform", "machine", "onnxruntime_version", "variant",
+    "timestamp_utc", "platform", "machine", "cpu_model", "cpu_cores", "memory_gb",
+    "gpu_name", "onnxruntime_version", "variant",
     "requested_provider", "component", "model_path", "session_providers",
     "coreml_model_format", "coreml_compute_units", "fixed_shapes",
     "image_height", "image_width", "samples", "warmup_passes", "measured_passes",
     "mean_load_ms", "mean_cold_ms", "mean_warm_ms", "executed_nodes_by_provider",
     "status", "error",
 )
+
+
+def read_command(arguments):
+    try:
+        return subprocess.check_output(arguments, text=True, timeout=10).strip()
+    except (OSError, subprocess.SubprocessError):
+        return ""
+
+
+def hardware_info():
+    """Best-effort hardware identification; empty strings where unavailable."""
+    system = platform.system()
+    cpu = ""
+    memory_gb = ""
+    if system == "Darwin":
+        cpu = read_command(["sysctl", "-n", "machdep.cpu.brand_string"])
+        memory = read_command(["sysctl", "-n", "hw.memsize"])
+        if memory.isdigit():
+            memory_gb = str(round(int(memory) / 2**30))
+    elif system == "Linux":
+        try:
+            for line in Path("/proc/cpuinfo").read_text().splitlines():
+                if line.startswith("model name"):
+                    cpu = line.split(":", 1)[1].strip()
+                    break
+            for line in Path("/proc/meminfo").read_text().splitlines():
+                if line.startswith("MemTotal"):
+                    memory_gb = str(round(int(line.split()[1]) / 2**20))
+                    break
+        except (OSError, ValueError, IndexError):
+            pass
+    cpu = cpu or platform.processor() or platform.machine()
+    cores = os.cpu_count()
+    gpu = read_command(["nvidia-smi", "--query-gpu=name", "--format=csv,noheader"])
+    if system == "Darwin" and not gpu and cpu.startswith("Apple"):
+        gpu = f"{cpu} (integrated)"
+    return {
+        "cpu_model": cpu,
+        "cpu_cores": str(cores) if cores else "",
+        "memory_gb": memory_gb,
+        "gpu_name": gpu.replace("\n", "; "),
+    }
 
 
 def positive_int(value):
@@ -235,6 +280,7 @@ def main():
             raise ValueError(f"Provider {provider} is unavailable; available providers: {available}")
     samples = load_samples(args.data_dir)
     tokenizer = SimpleTokenizer(bpe_path=str(args.bpe_path), context_length=32)
+    hardware = hardware_info()
     timestamp = datetime.now(timezone.utc)
     args.output_dir.mkdir(parents=True, exist_ok=True)
     output = args.output_dir / f"sam3_benchmark_{platform.system()}_{timestamp:%Y%m%dT%H%M%S_%fZ}.csv"
@@ -255,7 +301,8 @@ def main():
                 ordered = [provider] if provider == CPU else [provider, CPU]
                 common = {
                     "timestamp_utc": timestamp.isoformat(), "platform": platform.system(),
-                    "machine": platform.machine(), "onnxruntime_version": ort.__version__,
+                    "machine": platform.machine(), **hardware,
+                    "onnxruntime_version": ort.__version__,
                     "variant": variant, "requested_provider": provider,
                     "coreml_model_format": args.coreml_model_format if provider == "CoreMLExecutionProvider" else "",
                     "coreml_compute_units": args.coreml_compute_units if provider == "CoreMLExecutionProvider" else "",

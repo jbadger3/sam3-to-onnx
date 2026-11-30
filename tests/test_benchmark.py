@@ -187,7 +187,7 @@ def test_cold_and_warm_runs_use_expected_sessions(monkeypatch):
             return ["CPUExecutionProvider"]
 
     class Engine:
-        def __init__(self, paths, device, bpe_path, **kwargs):
+        def __init__(self, paths, device, bpe_path, component_devices=None, **kwargs):
             self.sessions = {name: Session() for name in benchmark.COMPONENTS}
             self.load_ms = dict.fromkeys(benchmark.COMPONENTS, 1.0)
             self.calls = []
@@ -228,3 +228,18 @@ def test_output_filename_includes_cpu_and_optional_gpu():
     assert benchmark.output_filename(apple, timestamp) == (
         f"sam3_benchmark_{system}_M2-Pro_20260102T030405_678901Z.csv"
     )
+
+
+def test_sweep_configurations_flip_text_and_decoder():
+    assert benchmark.sweep_configurations("coreml", sweep=False) == [("default", {})]
+    assert benchmark.sweep_configurations("cpu", sweep=True) == [("default", {})]
+    assert benchmark.sweep_configurations("coreml", sweep=True) == [
+        ("default", {}),
+        ("text_encoder=coreml", {"text_encoder": "coreml"}),
+        ("decoder=cpu", {"decoder": "cpu"}),
+    ]
+    assert benchmark.sweep_configurations("cuda", sweep=True) == [
+        ("default", {}),
+        ("text_encoder=cpu", {"text_encoder": "cpu"}),
+        ("decoder=cpu", {"decoder": "cpu"}),
+    ]

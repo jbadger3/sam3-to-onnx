@@ -167,3 +167,19 @@ def test_dynamic_decoder_passes_boxes_through(monkeypatch, fake_runtime):
     labels = np.ones((1, 3), dtype=np.int64)
     same_boxes, same_labels = engine.pad_box_prompts(boxes, labels)
     assert same_boxes is boxes and same_labels is labels
+
+
+def test_component_device_overrides():
+    overridden = inference.component_providers("coreml", {"text_encoder": "coreml", "decoder": "cpu"})
+    assert overridden["text_encoder"] == [("CoreMLExecutionProvider", COREML_OPTIONS), CPU]
+    assert overridden["decoder"] == [CPU]
+    assert overridden["image_encoder"] == [("CoreMLExecutionProvider", COREML_OPTIONS), CPU]
+
+
+def test_override_requiring_unavailable_provider_is_reported(monkeypatch, fake_runtime):
+    monkeypatch.setattr(inference.ort, "get_available_providers", lambda: [CPU])
+    with pytest.raises(RuntimeError, match="not available"):
+        inference.Sam3ONNXInference(
+            "vision", "text", "decoder", "bpe", device="cpu",
+            component_devices={"decoder": "coreml"},
+        )

@@ -30,7 +30,7 @@ sys.path.insert(0, str(ROOT))
 
 from exportsam3.onnx_inference import (
     COMPONENTS, DEVICE_PROVIDERS, DEVICES, ModelLoadTimeoutError, Sam3ONNXInference,
-    default_device,
+    default_component_devices, default_device,
 )
 
 
@@ -38,7 +38,7 @@ VARIANT_SUFFIXES = {"fp32": "_fp32", "fp16": "_fp16"}
 DEFAULT_LOAD_TIMEOUT_S = 20.0
 FIELDS = (
     "timestamp_utc", "platform", "cpu_model", "cpu_cores", "memory_gb", "gpu_name",
-    "onnxruntime_version", "model_variant", "device", "component", "session_providers",
+    "onnxruntime_version", "model_variant", "device", "placement", "component", "session_providers",
     "samples", "warmup_passes", "measured_passes",
     "mean_load_ms", "mean_cold_ms", "mean_warm_ms", "executed_nodes_by_provider",
     "status", "error",
@@ -73,6 +73,13 @@ def parse_args():
         "--device", action="append", choices=DEVICES,
         help="Device to benchmark; may be repeated (default: the best available "
              "device, so the image encoder never runs on CPU unless requested)",
+    )
+    parser.add_argument(
+        "--sweep-placements", action="store_true",
+        help="Also benchmark alternate component placements: the text encoder "
+             "and decoder are each flipped between CPU and the device "
+             "accelerator, one at a time. The image encoder always stays on "
+             "the accelerator.",
     )
     parser.add_argument(
         "--load-timeout", type=float, default=DEFAULT_LOAD_TIMEOUT_S,
@@ -141,16 +148,36 @@ def load_samples(data_dir):
     return samples
 
 
+def sweep_configurations(device, sweep):
+    """Placement configurations to benchmark on a device.
+
+    The default placement always runs; with sweep enabled, the text encoder
+    and decoder are each flipped between CPU and the device accelerator, one
+    at a time. The image encoder always stays on the accelerator, where it is
+    several times faster than CPU on every platform measured.
+    """
+    configurations = [("default", {})]
+    if not sweep or device == "cpu":
+        return configurations
+    defaults = default_component_devices(device)
+    for component in ("text_encoder", "decoder"):
+        flipped = "cpu" if defaults[component] != "cpu" else device
+        configurations.append((f"{component}={flipped}", {component: flipped}))
+    return configurations
+
+
 class BenchmarkInference(Sam3ONNXInference):
     """The shared inference engine plus per-component timing."""
 
-    def __init__(self, paths, device, bpe_path, profile_dir=None, load_timeout_s=None):
+    def __init__(self, paths, device, bpe_path, component_devices=None,
+                 profile_dir=None, load_timeout_s=None):
         super().__init__(
             vision_encoder_path=str(paths["image_encoder"]),
             text_encoder_path=str(paths["text_encoder"]),
             decoder_path=str(paths["decoder"]),
             bpe_path=str(bpe_path),
             device=device,
+            component_devices=component_devices,
             profile_dir=profile_dir,
             load_timeout_s=load_timeout_s,
         )
@@ -193,10 +220,11 @@ class BenchmarkInference(Sam3ONNXInference):
         return times
 
 
-def profile_counts(paths, device, bpe_path, sample, load_timeout_s=None):
+def profile_counts(paths, device, bpe_path, sample, component_devices=None, load_timeout_s=None):
     with tempfile.TemporaryDirectory(prefix="sam3-benchmark-profile-") as directory:
         engine = BenchmarkInference(
-            paths, device, bpe_path, profile_dir=Path(directory), load_timeout_s=load_timeout_s
+            paths, device, bpe_path, component_devices,
+            profile_dir=Path(directory), load_timeout_s=load_timeout_s,
         )
         engine.run(*sample)
         counts = {}
@@ -215,14 +243,17 @@ def profile_counts(paths, device, bpe_path, sample, load_timeout_s=None):
         return counts
 
 
-def benchmark(paths, device, bpe_path, samples, warmups, repetitions, load_timeout_s=None):
+def benchmark(paths, device, bpe_path, samples, warmups, repetitions,
+              component_devices=None, load_timeout_s=None):
     cold = {name: [] for name in (*COMPONENTS, "round_trip")}
     loads = {name: [] for name in COMPONENTS}
     reported = {}
     for index, sample in enumerate(samples):
         if index:
             del engine
-        engine = BenchmarkInference(paths, device, bpe_path, load_timeout_s=load_timeout_s)
+        engine = BenchmarkInference(
+            paths, device, bpe_path, component_devices, load_timeout_s=load_timeout_s
+        )
         for component in COMPONENTS:
             loads[component].append(engine.load_ms[component])
             actual = engine.sessions[component].get_providers()
@@ -242,7 +273,7 @@ def benchmark(paths, device, bpe_path, samples, warmups, repetitions, load_timeo
                 warm[name].append(value)
 
     del engine
-    counts = profile_counts(paths, device, bpe_path, samples[0], load_timeout_s)
+    counts = profile_counts(paths, device, bpe_path, samples[0], component_devices, load_timeout_s)
     return loads, cold, warm, reported, counts
 
 
@@ -290,18 +321,20 @@ def main():
                 print(f"Skipping {variant}: missing models: {', '.join(missing)}", file=sys.stderr)
                 continue
             for device in devices:
+              for placement, component_devices in sweep_configurations(device, args.sweep_placements):
                 common = {
                     "timestamp_utc": timestamp.isoformat(), "platform": platform.system(),
                     **hardware, "onnxruntime_version": ort.__version__,
                     "model_variant": directory.name, "device": device,
+                    "placement": placement,
                     "samples": len(samples), "warmup_passes": args.warmups,
                     "measured_passes": args.repetitions,
                 }
-                print(f"Benchmarking {directory.name} on {device}...", flush=True)
+                print(f"Benchmarking {directory.name} on {device} [{placement}]...", flush=True)
                 try:
                     loads, cold, warm, reported, counts = benchmark(
                         paths, device, args.bpe_path, samples, args.warmups,
-                        args.repetitions, args.load_timeout,
+                        args.repetitions, component_devices, args.load_timeout,
                     )
                 except (RuntimeError, ValueError, OSError, ort_errors.Fail,
                         ort_errors.InvalidArgument, ort_errors.RuntimeException,
@@ -310,7 +343,7 @@ def main():
                         ort_errors.EPFail, ort_errors.NotImplemented) as error:
                     errors += 1
                     status = "failed" if isinstance(error, ModelLoadTimeoutError) else "error"
-                    print(f"Failed {directory.name} / {device}: {error}", file=sys.stderr)
+                    print(f"Failed {directory.name} / {device} [{placement}]: {error}", file=sys.stderr)
                     writer.writerow({**common, "status": status, "error": str(error)})
                     file.flush()
                     continue

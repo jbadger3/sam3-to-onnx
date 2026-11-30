@@ -38,29 +38,38 @@ def default_device() -> str:
     return "cpu"
 
 
-def component_providers(device: str) -> dict:
-    """Best measured execution providers for each model component on a device.
+def device_providers(device: str) -> list:
+    """Execution providers for one model component on a device."""
+    if device == "cuda":
+        return ["CUDAExecutionProvider", CPU]
+    if device == "coreml":
+        return [
+            ("CoreMLExecutionProvider", {"ModelFormat": "MLProgram", "MLComputeUnits": "CPUAndGPU"}),
+            CPU,
+        ]
+    if device == "cpu":
+        return [CPU]
+    raise ValueError(f"Unknown device: {device}; expected one of {DEVICES}")
+
+
+def default_component_devices(device: str) -> dict:
+    """Best measured placement for each model component on a device.
 
     On CUDA every component runs on the GPU. On CoreML the image encoder and
     decoder run as MLProgram with CPU and GPU compute, while the text encoder
     runs on CPU, which matches CoreML's speed for it without the compile cost.
     """
-    if device == "cuda":
-        cuda = ["CUDAExecutionProvider", CPU]
-        return {component: list(cuda) for component in COMPONENTS}
     if device == "coreml":
-        coreml = (
-            "CoreMLExecutionProvider",
-            {"ModelFormat": "MLProgram", "MLComputeUnits": "CPUAndGPU"},
-        )
-        return {
-            "image_encoder": [coreml, CPU],
-            "text_encoder": [CPU],
-            "decoder": [coreml, CPU],
-        }
-    if device == "cpu":
-        return {component: [CPU] for component in COMPONENTS}
-    raise ValueError(f"Unknown device: {device}; expected one of {DEVICES}")
+        return {"image_encoder": "coreml", "text_encoder": "cpu", "decoder": "coreml"}
+    if device not in DEVICES:
+        raise ValueError(f"Unknown device: {device}; expected one of {DEVICES}")
+    return {component: device for component in COMPONENTS}
+
+
+def component_providers(device: str, component_devices: Optional[dict] = None) -> dict:
+    """Per-component execution providers, with optional placement overrides."""
+    placements = {**default_component_devices(device), **(component_devices or {})}
+    return {component: device_providers(placements[component]) for component in COMPONENTS}
 
 
 
@@ -136,6 +145,7 @@ class Sam3ONNXInference:
         image_height: int = 1008,
         image_width: int = 1008,
         device: Optional[str] = None,
+        component_devices: Optional[dict] = None,
         profile_dir: Optional[Path] = None,
         load_timeout_s: Optional[float] = None,
     ):
@@ -143,23 +153,25 @@ class Sam3ONNXInference:
         self.image_width = image_width
         self.device = device or default_device()
 
+        placements = {**default_component_devices(self.device), **(component_devices or {})}
         available = ort.get_available_providers()
-        required = DEVICE_PROVIDERS[self.device] if self.device in DEVICE_PROVIDERS else None
-        if required is None or required not in available:
-            raise RuntimeError(
-                f"Device {self.device!r} requires {required}, which is not available; "
-                f"available providers: {available}"
-            )
-        if self.device == "cuda":
+        for placement in sorted({self.device, *placements.values()}):
+            required = DEVICE_PROVIDERS.get(placement)
+            if required is None or required not in available:
+                raise RuntimeError(
+                    f"Device {placement!r} requires {required}, which is not available; "
+                    f"available providers: {available}"
+                )
+        if "cuda" in {self.device, *placements.values()}:
             self._preload_ort_dlls()
-        logger.info("Using device %s", self.device)
+        logger.info("Using device %s with placements %s", self.device, placements)
 
         paths = {
             "image_encoder": vision_encoder_path,
             "text_encoder": text_encoder_path,
             "decoder": decoder_path,
         }
-        providers = component_providers(self.device)
+        providers = component_providers(self.device, component_devices)
         self.sessions = {}
         self.load_ms = {}
         for component in COMPONENTS:

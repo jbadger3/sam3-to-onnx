@@ -77,7 +77,31 @@ exactly the execution providers used in production: everything on the GPU for
 compute) with the text encoder on CPU for `coreml`, and everything on CPU for
 `cpu`. By default only the best available device is benchmarked, so the image
 encoder never runs on CPU unless `--device cpu` is requested explicitly
-(`--device` may be repeated).
+(`--device` may be repeated). Add `--sweep-placements` to also benchmark
+alternate component placements — the text encoder and decoder are each flipped
+between CPU and the device accelerator, one at a time — to check whether the
+default placement is the best one on your hardware.
+
+### Results
+
+The fastest configuration is the default export (`--all`: graph transforms +
+fp16) with the default component placement. Warm per-image times for a text
+prompt, Apple M2 Pro (32 GB):
+
+| Component | Placement | Warm time |
+|---|---|---|
+| image_encoder | CoreML (GPU) | 1.29 s |
+| text_encoder | CPU | 64 ms |
+| decoder | CoreML (GPU) | 296 ms |
+| **round trip** | | **1.66 s** |
+
+`--sweep-placements` confirms the placement: moving the text encoder to CoreML
+is a wash (1.68 s round trip, +3.4 s session load) and moving the decoder to
+CPU is much slower (2.95 s). For comparison, the original un-transformed fp32
+export ran ~12.4 s per image on CPU, and the CoreML provider could not load it
+at all. On CUDA every component belongs on the GPU (RTX 3090: ~157 ms image
+encoder; a text encoder benchmarked on an older CPU cost ~154 ms of a ~389 ms
+round trip, which the all-GPU default avoids).
 
 It uses the `text_1` prompt for each of the three test images. For each device
 and model variant, it loads fresh sessions for each image and averages the first

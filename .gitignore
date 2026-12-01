@@ -225,3 +225,5 @@ outputs/
 #test data output
 tests/data/torch*
 tests/data/onnx*
+
+.DS_Store

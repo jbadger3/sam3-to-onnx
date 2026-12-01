@@ -1,5 +1,7 @@
 import argparse
+import logging
 from pathlib import Path
+from time import perf_counter
 from typing import Optional
 from importlib.util import find_spec
 
@@ -13,6 +15,61 @@ try:
 except ImportError:
     from text_tokenizer import SimpleTokenizer as Tokenizer
     from utils import get_nvidia_lib_paths
+
+
+logger = logging.getLogger(__name__)
+
+COMPONENTS = ("image_encoder", "text_encoder", "decoder")
+DEVICES = ("cuda", "coreml", "cpu")
+CPU = "CPUExecutionProvider"
+DEVICE_PROVIDERS = {"cuda": "CUDAExecutionProvider", "coreml": "CoreMLExecutionProvider", "cpu": CPU}
+
+
+class ModelLoadTimeoutError(RuntimeError):
+    """All model components did not load within the time budget."""
+
+
+def default_device() -> str:
+    """Pick the best available device: cuda, then coreml, then cpu."""
+    available = ort.get_available_providers()
+    for device in DEVICES:
+        if DEVICE_PROVIDERS[device] in available:
+            return device
+    return "cpu"
+
+
+def device_providers(device: str) -> list:
+    """Execution providers for one model component on a device."""
+    if device == "cuda":
+        return ["CUDAExecutionProvider", CPU]
+    if device == "coreml":
+        return [
+            ("CoreMLExecutionProvider", {"ModelFormat": "MLProgram", "MLComputeUnits": "CPUAndGPU"}),
+            CPU,
+        ]
+    if device == "cpu":
+        return [CPU]
+    raise ValueError(f"Unknown device: {device}; expected one of {DEVICES}")
+
+
+def default_component_devices(device: str) -> dict:
+    """Best measured placement for each model component on a device.
+
+    On CUDA every component runs on the GPU. On CoreML the image encoder and
+    decoder run as MLProgram with CPU and GPU compute, while the text encoder
+    runs on CPU, which matches CoreML's speed for it without the compile cost.
+    """
+    if device == "coreml":
+        return {"image_encoder": "coreml", "text_encoder": "cpu", "decoder": "coreml"}
+    if device not in DEVICES:
+        raise ValueError(f"Unknown device: {device}; expected one of {DEVICES}")
+    return {component: device for component in COMPONENTS}
+
+
+def component_providers(device: str, component_devices: Optional[dict] = None) -> dict:
+    """Per-component execution providers, with optional placement overrides."""
+    placements = {**default_component_devices(device), **(component_devices or {})}
+    return {component: device_providers(placements[component]) for component in COMPONENTS}
 
 
 
@@ -87,23 +144,82 @@ class Sam3ONNXInference:
         bpe_path: str,
         image_height: int = 1008,
         image_width: int = 1008,
-        device: str = "cuda",
+        device: Optional[str] = None,
+        component_devices: Optional[dict] = None,
+        profile_dir: Optional[Path] = None,
+        load_timeout_s: Optional[float] = None,
+        enable_mem_reuse: bool = True,
     ):
         self.image_height = image_height
         self.image_width = image_width
+        self.device = device or default_device()
 
-        providers = (
-            ["CUDAExecutionProvider", "CPUExecutionProvider"]
-            if device == "cuda"
-            else ["CPUExecutionProvider"]
-        )
-        self._preload_ort_dlls()
+        placements = {**default_component_devices(self.device), **(component_devices or {})}
+        available = ort.get_available_providers()
+        for placement in sorted({self.device, *placements.values()}):
+            required = DEVICE_PROVIDERS.get(placement)
+            if required is None or required not in available:
+                raise RuntimeError(
+                    f"Device {placement!r} requires {required}, which is not available; "
+                    f"available providers: {available}"
+                )
+        if "cuda" in {self.device, *placements.values()}:
+            self._preload_ort_dlls()
+        logger.info("Using device %s with placements %s", self.device, placements)
 
-        self.vision_encoder = ort.InferenceSession(
-            vision_encoder_path, providers=providers
+        paths = {
+            "image_encoder": vision_encoder_path,
+            "text_encoder": text_encoder_path,
+            "decoder": decoder_path,
+        }
+        providers = component_providers(self.device, component_devices)
+        self.sessions = {}
+        self.load_ms = {}
+        for component in COMPONENTS:
+            options = None
+            if profile_dir is not None or not enable_mem_reuse:
+                options = ort.SessionOptions()
+                options.enable_mem_reuse = enable_mem_reuse
+                if profile_dir is not None:
+                    options.enable_profiling = True
+                    options.profile_file_prefix = str(Path(profile_dir) / component)
+            start = perf_counter()
+            session = ort.InferenceSession(
+                str(paths[component]), sess_options=options, providers=providers[component]
+            )
+            self.load_ms[component] = (perf_counter() - start) * 1000
+            total_load_s = sum(self.load_ms.values()) / 1000
+            if load_timeout_s is not None and total_load_s > load_timeout_s:
+                raise ModelLoadTimeoutError(
+                    f"Loading aborted after {component}: {total_load_s:.1f} s total "
+                    f"exceeds the {load_timeout_s:.0f} s budget"
+                )
+            requested = providers[component][0]
+            requested_name = requested[0] if isinstance(requested, tuple) else requested
+            if requested_name != CPU:
+                session.disable_fallback()
+                if requested_name not in session.get_providers():
+                    raise RuntimeError(
+                        f"{component}: requested provider {requested_name} failed to initialize"
+                    )
+            logger.info(
+                "Loaded %s in %.0f ms on %s",
+                component, self.load_ms[component], session.get_providers(),
+            )
+            self.sessions[component] = session
+
+        self.vision_encoder = self.sessions["image_encoder"]
+        self.text_encoder = self.sessions["text_encoder"]
+        self.decoder = self.sessions["decoder"]
+
+        boxes_input = next(
+            (item for item in self.decoder.get_inputs() if item.name == "input_boxes"), None
         )
-        self.text_encoder = ort.InferenceSession(text_encoder_path, providers=providers)
-        self.decoder = ort.InferenceSession(decoder_path, providers=providers)
+        self.num_box_slots = (
+            boxes_input.shape[1]
+            if boxes_input is not None and isinstance(boxes_input.shape[1], int)
+            else None
+        )
 
         self.tokenizer = Tokenizer(bpe_path=bpe_path, context_length=32)
 
@@ -140,6 +256,31 @@ class Sam3ONNXInference:
             None, {"input_ids": input_ids, "attention_mask": attention_mask}
         )
         return outputs[0], outputs[1]
+
+    def pad_box_prompts(
+        self, input_boxes: np.ndarray, input_boxes_labels: np.ndarray
+    ) -> tuple[np.ndarray, np.ndarray]:
+        """Pad box prompts to the decoder's fixed slot count.
+
+        Unused slots carry the -10 "no box" label, which the decoder masks out
+        internally, so padding does not change results.
+        """
+        slots = self.num_box_slots
+        count = input_boxes.shape[1]
+        if slots is None or count == slots:
+            return input_boxes, input_boxes_labels
+        if count > slots:
+            raise ValueError(
+                f"Got {count} box prompts, but this decoder supports at most {slots}"
+            )
+        pad = slots - count
+        input_boxes = np.concatenate(
+            [input_boxes, np.zeros((1, pad, 4), dtype=input_boxes.dtype)], axis=1
+        )
+        input_boxes_labels = np.concatenate(
+            [input_boxes_labels, np.full((1, pad), -10, dtype=input_boxes_labels.dtype)], axis=1
+        )
+        return input_boxes, input_boxes_labels
 
     def decode(
         self,
@@ -211,6 +352,7 @@ class Sam3ONNXInference:
         else:
             input_boxes = np.zeros((1, 1, 4), dtype=np.float32)
             input_boxes_labels = np.full((1, 1), -10, dtype=np.int64)
+        input_boxes, input_boxes_labels = self.pad_box_prompts(input_boxes, input_boxes_labels)
 
         outputs = self.decode(
             vision_features,
@@ -328,7 +470,8 @@ def main():
         "--output", type=str, default="output-v2.png", help="Output path"
     )
     parser.add_argument("--conf", type=float, default=0.5, help="Confidence threshold")
-    parser.add_argument("--device", type=str, default="cuda")
+    parser.add_argument("--device", type=str, default=None, choices=DEVICES,
+                        help="Inference device (default: best available)")
     parser.add_argument("--image-height", type=int, default=1008)
     parser.add_argument("--image-width", type=int, default=1008)
     args = parser.parse_args()

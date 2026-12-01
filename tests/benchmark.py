@@ -73,7 +73,8 @@ VARIANT_SUFFIXES = {"fp32": "_fp32", "fp16": "_fp16"}
 DEFAULT_LOAD_TIMEOUT_S = 20.0
 FIELDS = (
     "timestamp_utc", "platform", "cpu_model", "cpu_cores", "memory_gb", "gpu_name",
-    "onnxruntime_version", "model_variant", "device", "placement", "component", "session_providers",
+    "onnxruntime_version", "model_variant", "device", "placement", "enable_mem_reuse",
+    "component", "session_providers",
     "samples", "warmup_passes", "measured_passes",
     "mean_load_ms", "mean_cold_ms", "mean_warm_ms", "executed_nodes_by_provider",
     "status", "error",
@@ -120,6 +121,10 @@ def parse_args():
         "--load-timeout", type=float, default=DEFAULT_LOAD_TIMEOUT_S,
         help="Abort a test and record it as failed when loading all components "
              f"takes longer than this many seconds (default: {DEFAULT_LOAD_TIMEOUT_S:.0f})",
+    )
+    parser.add_argument(
+        "--disable-mem-reuse", action="store_true",
+        help="Disable ONNX Runtime node-output memory reuse (useful for testing dynamic-shape CUDA models)",
     )
     return parser.parse_args()
 
@@ -205,7 +210,7 @@ class BenchmarkInference(Sam3ONNXInference):
     """The shared inference engine plus per-component timing."""
 
     def __init__(self, paths, device, bpe_path, component_devices=None,
-                 profile_dir=None, load_timeout_s=None):
+                 profile_dir=None, load_timeout_s=None, enable_mem_reuse=True):
         super().__init__(
             vision_encoder_path=str(paths["image_encoder"]),
             text_encoder_path=str(paths["text_encoder"]),
@@ -215,6 +220,7 @@ class BenchmarkInference(Sam3ONNXInference):
             component_devices=component_devices,
             profile_dir=profile_dir,
             load_timeout_s=load_timeout_s,
+            enable_mem_reuse=enable_mem_reuse,
         )
         image_shape = self.sessions["image_encoder"].get_inputs()[0].shape
         if len(image_shape) != 4 or not all(isinstance(size, int) and size > 0 for size in image_shape[2:]):
@@ -255,11 +261,13 @@ class BenchmarkInference(Sam3ONNXInference):
         return times
 
 
-def profile_counts(paths, device, bpe_path, sample, component_devices=None, load_timeout_s=None):
+def profile_counts(paths, device, bpe_path, sample, component_devices=None,
+                   load_timeout_s=None, enable_mem_reuse=True):
     with tempfile.TemporaryDirectory(prefix="sam3-benchmark-profile-") as directory:
         engine = BenchmarkInference(
             paths, device, bpe_path, component_devices,
             profile_dir=Path(directory), load_timeout_s=load_timeout_s,
+            enable_mem_reuse=enable_mem_reuse,
         )
         engine.run(*sample)
         counts = {}
@@ -279,7 +287,7 @@ def profile_counts(paths, device, bpe_path, sample, component_devices=None, load
 
 
 def benchmark(paths, device, bpe_path, samples, warmups, repetitions,
-              component_devices=None, load_timeout_s=None):
+              component_devices=None, load_timeout_s=None, enable_mem_reuse=True):
     cold = {name: [] for name in (*COMPONENTS, "round_trip")}
     loads = {name: [] for name in COMPONENTS}
     reported = {}
@@ -287,7 +295,8 @@ def benchmark(paths, device, bpe_path, samples, warmups, repetitions,
         if index:
             del engine
         engine = BenchmarkInference(
-            paths, device, bpe_path, component_devices, load_timeout_s=load_timeout_s
+            paths, device, bpe_path, component_devices, load_timeout_s=load_timeout_s,
+            enable_mem_reuse=enable_mem_reuse,
         )
         for component in COMPONENTS:
             loads[component].append(engine.load_ms[component])
@@ -308,7 +317,10 @@ def benchmark(paths, device, bpe_path, samples, warmups, repetitions,
                 warm[name].append(value)
 
     del engine
-    counts = profile_counts(paths, device, bpe_path, samples[0], component_devices, load_timeout_s)
+    counts = profile_counts(
+        paths, device, bpe_path, samples[0], component_devices, load_timeout_s,
+        enable_mem_reuse,
+    )
     return loads, cold, warm, reported, counts
 
 
@@ -362,6 +374,7 @@ def main():
                     **hardware, "onnxruntime_version": ort.__version__,
                     "model_variant": directory.name, "device": device,
                     "placement": placement,
+                    "enable_mem_reuse": not args.disable_mem_reuse,
                     "samples": len(samples), "warmup_passes": args.warmups,
                     "measured_passes": args.repetitions,
                 }
@@ -370,6 +383,7 @@ def main():
                     loads, cold, warm, reported, counts = benchmark(
                         paths, device, args.bpe_path, samples, args.warmups,
                         args.repetitions, component_devices, args.load_timeout,
+                        not args.disable_mem_reuse,
                     )
                 except (RuntimeError, ValueError, OSError, ort_errors.Fail,
                         ort_errors.InvalidArgument, ort_errors.RuntimeException,

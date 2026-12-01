@@ -35,6 +35,7 @@ class Session:
 
     def __init__(self, path, sess_options=None, providers=None):
         self.path = str(path)
+        self.sess_options = sess_options
         self.providers = providers
         self.fallback_disabled = False
         Session.instances.append(self)
@@ -82,6 +83,15 @@ def test_cuda_device_runs_every_component_on_gpu(monkeypatch, fake_runtime):
     build("cuda")
     assert all(s.providers == ["CUDAExecutionProvider", CPU] for s in fake_runtime.instances)
     assert all(s.fallback_disabled for s in fake_runtime.instances)
+
+
+def test_mem_reuse_can_be_disabled_for_every_component(monkeypatch, fake_runtime):
+    monkeypatch.setattr(inference.ort, "get_available_providers",
+                        lambda: ["CUDAExecutionProvider", CPU])
+    inference.Sam3ONNXInference(
+        "vision", "text", "decoder", "bpe", device="cuda", enable_mem_reuse=False
+    )
+    assert all(not session.sess_options.enable_mem_reuse for session in fake_runtime.instances)
 
 
 def test_auto_device_selection(monkeypatch, fake_runtime):

@@ -148,6 +148,7 @@ class Sam3ONNXInference:
         component_devices: Optional[dict] = None,
         profile_dir: Optional[Path] = None,
         load_timeout_s: Optional[float] = None,
+        enable_mem_reuse: bool = True,
     ):
         self.image_height = image_height
         self.image_width = image_width
@@ -176,10 +177,12 @@ class Sam3ONNXInference:
         self.load_ms = {}
         for component in COMPONENTS:
             options = None
-            if profile_dir is not None:
+            if profile_dir is not None or not enable_mem_reuse:
                 options = ort.SessionOptions()
-                options.enable_profiling = True
-                options.profile_file_prefix = str(Path(profile_dir) / component)
+                options.enable_mem_reuse = enable_mem_reuse
+                if profile_dir is not None:
+                    options.enable_profiling = True
+                    options.profile_file_prefix = str(Path(profile_dir) / component)
             start = perf_counter()
             session = ort.InferenceSession(
                 str(paths[component]), sess_options=options, providers=providers[component]

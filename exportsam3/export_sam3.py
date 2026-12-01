@@ -441,6 +441,24 @@ def apply_precision(model_path: Path, precision: str):
     converted_path.replace(model_path)
 
 
+def externalize_model_weights(model_path: Path):
+    import onnx
+
+    sidecar_path = model_path.with_name(f"{model_path.name}.data")
+    model = onnx.load_model(str(model_path), load_external_data=True)
+    sidecar_path.unlink(missing_ok=True)
+    onnx.save_model(
+        model,
+        str(model_path),
+        save_as_external_data=True,
+        all_tensors_to_one_file=True,
+        location=sidecar_path.name,
+        size_threshold=1024,
+        convert_attribute=False,
+    )
+    print(f"External data saved to {sidecar_path}")
+
+
 def export_vision_encoder(
     model: Sam3Model,
     output_dir: Path,
@@ -484,13 +502,9 @@ def export_vision_encoder(
             model_path, {"batch": 1}, expected_rotary_negations=2 * len(wrapper.layers)
         )
     apply_precision(model_path, precision)
+    if use_external_data:
+        externalize_model_weights(model_path)
     print(f"Vision encoder export complete.  Model saved to {model_path}")
-    if use_external_data and not graph_transform_opts:
-        print("Creating external data for vision encoder...")
-        import onnx
-        onnx_model = onnx.load_model(str(model_path))
-        onnx.save_model(onnx_model, str(model_path), save_as_external_data=True, all_tensors_to_one_file=True, location=f"{model_name}.data", size_threshold=0, convert_attribute=False)
-        print(f"External data for vision encoder saved to {output_dir / (model_name + '.data')}")
 
 
 def export_text_encoder(
@@ -527,13 +541,9 @@ def export_text_encoder(
     if graph_transform_opts:
         apply_graph_transforms(model_path, {"batch": 1}, expected_rotary_negations=0)
     apply_precision(model_path, precision)
+    if use_external_data:
+        externalize_model_weights(model_path)
     print(f"Text encoder export complete.  Model saved to {model_path}")
-    if use_external_data and not graph_transform_opts:
-        print("Creating external data for text encoder...")
-        import onnx
-        onnx_model = onnx.load_model(str(model_path))
-        onnx.save_model(onnx_model, str(model_path), save_as_external_data=True, all_tensors_to_one_file=True, location=f"{model_name}.data", size_threshold=0, convert_attribute=False)
-        print(f"External data for text encoder saved to {output_dir / (model_name + '.data')}")
 
 
 def export_decoder(
@@ -604,13 +614,9 @@ def export_decoder(
             model_path, {"batch": 1, "num_boxes": NUM_BOX_SLOTS}, expected_rotary_negations=0
         )
     apply_precision(model_path, precision)
+    if use_external_data:
+        externalize_model_weights(model_path)
     print(f"Decoder export complete.  Model saved to {model_path}")
-    if use_external_data and not graph_transform_opts:
-        print("Creating external data for decoder...")
-        import onnx
-        onnx_model = onnx.load_model(str(model_path))
-        onnx.save_model(onnx_model, str(model_path), save_as_external_data=True, all_tensors_to_one_file=True, location=f"{model_name}.data", size_threshold=0, convert_attribute=False)
-        print(f"External data for decoder saved to {output_dir / (model_name + '.data')}")
 
 
 def main():

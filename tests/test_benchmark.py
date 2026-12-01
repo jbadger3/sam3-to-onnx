@@ -104,6 +104,19 @@ def test_cpu_benchmark_creates_csv_and_skips_missing_variant(tmp_path, benchmark
             assert not row["executed_nodes_by_provider"]
 
 
+def test_disable_mem_reuse_is_recorded_in_csv(tmp_path, benchmark_data):
+    model_dir, data = benchmark_data
+    output = tmp_path / "output"
+    result = run_benchmark(
+        model_dir, data, output, "--disable-mem-reuse", "--warmups", "0", "--repetitions", "1"
+    )
+    assert result.returncode == 0, result.stderr
+    with next(output.glob("*.csv")).open(newline="") as file:
+        rows = list(csv.DictReader(file))
+    assert rows
+    assert {row["enable_mem_reuse"] for row in rows} == {"False"}
+
+
 def test_both_model_variants_are_benchmarked(tmp_path, benchmark_data):
     model_dir, data = benchmark_data
     fp16 = tmp_path / "onnx_graph_opt_fp16"

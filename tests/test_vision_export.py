@@ -135,8 +135,14 @@ def test_optimized_vision_export_matches_original(tmp_path, height, width):
         model, tmp_path, device="cpu", image_height=height, image_width=width,
         graph_transform_opts=True, use_external_data=True, precision="fp32",
     )
-    assert not (tmp_path / "sam3_image_encoder_fp32.onnx.data").exists()
-    exported = onnx.load(tmp_path / "sam3_image_encoder_fp32.onnx")
+    model_path = tmp_path / "sam3_image_encoder_fp32.onnx"
+    sidecar_path = tmp_path / "sam3_image_encoder_fp32.onnx.data"
+    assert sidecar_path.is_file()
+    metadata = onnx.load(model_path, load_external_data=False)
+    assert any(tensor.external_data for tensor in metadata.graph.initializer)
+    assert any(not tensor.external_data for tensor in metadata.graph.initializer)
+    onnx.checker.check_model(str(model_path))
+    exported = onnx.load(model_path)
     assert exported.graph.input[0].type.tensor_type.shape.dim[0].dim_value == 1
     gemms = [node for node in exported.graph.node if node.op_type == "Gemm"]
     assert gemms
@@ -156,6 +162,49 @@ def test_optimized_vision_export_matches_original(tmp_path, height, width):
         np.testing.assert_allclose(onnx_output, original_output.numpy(), rtol=1e-4, atol=1e-5)
     with pytest.raises(ort.capi.onnxruntime_pybind11_state.InvalidArgument):
         session.run(None, {"images": images.numpy()})
+
+
+def test_external_data_export_replaces_stale_sidecar_and_keeps_small_tensors_inline(tmp_path):
+    large = onnx.numpy_helper.from_array(
+        np.arange(1024, dtype=np.float32).reshape(32, 32), "large"
+    )
+    small = onnx.numpy_helper.from_array(np.ones(32, dtype=np.float32), "small")
+    graph = onnx.helper.make_graph(
+        [
+            onnx.helper.make_node("MatMul", ["input", "large"], ["product"]),
+            onnx.helper.make_node("Add", ["product", "small"], ["output"]),
+        ],
+        "external_data_test",
+        [onnx.helper.make_tensor_value_info("input", onnx.TensorProto.FLOAT, [1, 32])],
+        [onnx.helper.make_tensor_value_info("output", onnx.TensorProto.FLOAT, [1, 32])],
+        [large, small],
+    )
+    model = onnx.helper.make_model(
+        graph, opset_imports=[onnx.helper.make_opsetid("", 17)]
+    )
+    model.ir_version = 10
+    model_path = tmp_path / "external.onnx"
+    onnx.save_model(model, str(model_path))
+
+    exporter.externalize_model_weights(model_path)
+    sidecar_path = tmp_path / "external.onnx.data"
+    sidecar_size = sidecar_path.stat().st_size
+    sidecar_path.write_bytes(sidecar_path.read_bytes() + b"stale")
+    exporter.externalize_model_weights(model_path)
+
+    external_model = onnx.load(model_path, load_external_data=False)
+    initializers = {tensor.name: tensor for tensor in external_model.graph.initializer}
+    assert initializers["large"].external_data
+    assert not initializers["small"].external_data
+    assert sidecar_path.stat().st_size == sidecar_size
+    assert initializers["large"].external_data[1].value == "0"
+    onnx.checker.check_model(str(model_path))
+    session = ort.InferenceSession(str(model_path), providers=["CPUExecutionProvider"])
+    result = session.run(None, {"input": np.ones((1, 32), dtype=np.float32)})[0]
+    np.testing.assert_array_equal(
+        result,
+        np.arange(1024, dtype=np.float32).reshape(32, 32).sum(axis=0, keepdims=True) + 1,
+    )
 
 
 @pytest.mark.parametrize(("arguments", "expected_dir", "optimized", "precision"), [

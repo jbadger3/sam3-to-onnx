@@ -32,18 +32,8 @@ encoder, text encoder, decoder), saving them in `outputs/onnx_graph_opt_fp16`
 as `sam3_<component>_fp16.onnx`. By default the export applies graph transforms
 that provide both CoreML compatibility and boost to inference speed.  See 
 `exportsam3/graph_transforms.py` for details.
-The graph-optimized decoder has 20 box-prompt slots; `predict()` pads unused
-slots automatically and raises a clear error past the cap.
+The graph-optimized decoder has 20 box-prompt slots statically baked in.
 
-Output directories follow `onnx[_graph_opt]_<precision>` and model names carry
-the precision suffix. Use `--precision fp32` to skip the float16 conversion,
-and `--no-graph-transform-opts` for dynamic-batch models without the graph
-transforms:
-
-```bash
-python exportsam3/export_sam3.py --all --precision fp32   # outputs/onnx_graph_opt_fp32
-python exportsam3/export_sam3.py --all --no-graph-transform-opts  # outputs/onnx_fp16, dynamic batch
-```
 
 For additional export options run:
 
@@ -71,6 +61,8 @@ Results so far (text prompt, per image, warmed up; best settings in bold):
 | **Apple M2 Pro** | **onnx_graph_opt_fp16** | **image encoder: CoreML**<br>**text encoder: CPU**<br>**decoder: CoreML** | **1.66 s** |
 | Apple M2 Pro | onnx_graph_opt_fp16 | image encoder: CoreML<br>text encoder: CoreML<br>decoder: CoreML | 1.68 s |
 | Apple M2 Pro | onnx_graph_opt_fp16 | image encoder: CoreML<br>text encoder: CPU<br>decoder: CPU | 2.95 s |
+| **NVIDIA RTX 3090** | **onnx_graph_opt_fp16** | **image encoder: CUDA**<br>**text encoder: CUDA**<br>**decoder: CUDA** | **0.24 s** |
+| NVIDIA RTX 3090 | onnx_graph_opt_fp32 | image encoder: CUDA<br>text encoder: CUDA<br>decoder: CUDA | 0.41 s |
 
 For reference, the original un-transformed fp32 export ran ~12.4 s per image
 on CPU, and CoreML could not load it at all.
@@ -80,6 +72,7 @@ Model load times (fresh sessions, default placement):
 | Platform | Model | image encoder | text encoder | decoder | Total |
 |---|---|---|---|---|---|
 | Apple M2 Pro | onnx_graph_opt_fp16 | 4.4 s | 0.8 s | 2.5 s | 7.6 s |
+| NVIDIA RTX 3090 | onnx_graph_opt_fp16 | 0.8 s | 0.5 s | 0.3 s | 1.6 s |
 
 ### Devices
 

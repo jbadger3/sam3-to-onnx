@@ -27,7 +27,13 @@ To create the ONNX models run:
 python exportsam3/export_sam3.py --all
 ```
 
-This will export all 3 model components that you need to run inference (image encoder, text encoder, decoder) saving them in outputs/onnx
+This will export all 3 model components that you need to run inference (image
+encoder, text encoder, decoder), saving them in `outputs/onnx_graph_opt_fp16`
+as `sam3_<component>_fp16.onnx`. By default the export applies graph transforms
+that provide both CoreML compatibility and boost to inference speed.  See 
+`exportsam3/graph_transforms.py` for details.
+The graph-optimized decoder has 20 box-prompt slots statically baked in.
+
 
 For additional export options run:
 
@@ -35,22 +41,49 @@ For additional export options run:
 python exportsam3/export_sam3.py --help
 ```
 
-### Optimization
+Note: the export device defaults to `cuda`; pass `--device cpu` on machines
+without an NVIDIA GPU. The conversions can take a while, so be patient.
 
-You can cut the model sizes of the image encoder and text encoder in half by converting
-supported ops and their associated weights to fp16 precision.
+## Benchmarking
 
-Generate mixed precision models using:
+To run benchmarks on exported models, run:
 
 ```bash
-python exportsam3/optimization.py
+python tests/benchmark.py
 ```
 
-Notes: 
+See the docstring in `tests/benchmark.py` for methodology and CSV details; use
+`--sweep-placements` to check alternate component placements on your hardware.
+Results so far (text prompt, per image, warmed up; best settings in bold):
 
-* currently there is no optimization pass being run on the decoder.  It's already fairly small and inference is fast.
+| Platform | Model | Execution placement | Inference time |
+|---|---|---|---|
+| **Apple M2 Pro** | **onnx_graph_opt_fp16** | **image encoder: CoreML**<br>**text encoder: CPU**<br>**decoder: CoreML** | **1.66 s** |
+| Apple M2 Pro | onnx_graph_opt_fp16 | image encoder: CoreML<br>text encoder: CoreML<br>decoder: CoreML | 1.68 s |
+| Apple M2 Pro | onnx_graph_opt_fp16 | image encoder: CoreML<br>text encoder: CPU<br>decoder: CPU | 2.95 s |
+| **NVIDIA RTX 3090** | **onnx_graph_opt_fp16** | **image encoder: CUDA**<br>**text encoder: CUDA**<br>**decoder: CUDA** | **0.24 s** |
+| NVIDIA RTX 3090 | onnx_graph_opt_fp32 | image encoder: CUDA<br>text encoder: CUDA<br>decoder: CUDA | 0.41 s |
 
-* All of the optimizations run on CPU and can take a while, so be patient.
+For reference, the original un-transformed fp32 export ran ~12.4 s per image
+on CPU, and CoreML could not load it at all.
+
+Model load times (fresh sessions, default placement):
+
+| Platform | Model | image encoder | text encoder | decoder | Total |
+|---|---|---|---|---|---|
+| Apple M2 Pro | onnx_graph_opt_fp16 | 4.4 s | 0.8 s | 2.5 s | 7.6 s |
+| NVIDIA RTX 3090 | onnx_graph_opt_fp16 | 0.8 s | 0.5 s | 0.3 s | 1.6 s |
+
+### Devices
+
+`Sam3ONNXInference` picks the best available device automatically (`cuda`,
+then `coreml`, then `cpu`); pass `device=` to override. On CoreML the image
+encoder and decoder use MLProgram with CPU and GPU compute while the text
+encoder runs on CPU, which matches CoreML's speed for it without the compile
+cost. If a requested accelerator is unavailable or fails to initialize, a
+`RuntimeError` is raised rather than silently falling back to CPU. The engine
+logs device selection, per-component providers, and load times through the
+standard `logging` module (logger `exportsam3.onnx_inference`).
 
 ## Inference Example
 
@@ -65,21 +98,20 @@ from exportsam3.onnx_inference import Sam3ONNXInference
 from exportsam3.utils import annotate_image, model_outputs_to_annotations
 
 project_root = Path('.')
-models_dir = project_root / 'outputs' / 'onnx'
+models_dir = project_root / 'outputs' / 'onnx_graph_opt_fp16'
 bpe_path = project_root / 'exportsam3' / 'assets' / 'bpe_simple_vocab_16e6.txt.gz'
 image_path = project_root / 'tests' / 'data' / 'images' / 'plants.jpg'
 output_path = project_root / 'plants_annotated.jpg'
 text_prompt = 'plants in pots'
 
 providers = ort.get_available_providers()
-device = 'cuda' if 'CUDAExecutionProvider' in providers else 'cpu'
 
 engine = Sam3ONNXInference(
-	vision_encoder_path=str(models_dir / 'sam3_image_encoder.onnx'),
-	text_encoder_path=str(models_dir / 'sam3_text_encoder.onnx'),
-	decoder_path=str(models_dir / 'sam3_decoder.onnx'),
+	vision_encoder_path=str(models_dir / 'sam3_image_encoder_fp16.onnx'),
+	text_encoder_path=str(models_dir / 'sam3_text_encoder_fp16.onnx'),
+	decoder_path=str(models_dir / 'sam3_decoder_fp16.onnx'),
 	bpe_path=str(bpe_path),
-	device=device,
+	# device defaults to the best available: cuda, then coreml, then cpu
 )
 
 image = np.array(Image.open(image_path).convert('RGB'))
